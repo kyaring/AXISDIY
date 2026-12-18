@@ -12,7 +12,7 @@ from node_adapter import apply, isolated
 
 
 @contextmanager
-def four_nodes(axis):
+def four_nodes(axis, remote=False):
     if not isolated():
         raise RuntimeError('private user and network namespaces required')
     def run(*args):
@@ -27,12 +27,15 @@ def four_nodes(axis):
         try:
             for n in range(1, 5):
                 name = f'n{n}'
+                root = Path(tmp) / name if remote else Path(tmp)
+                if remote:
+                    (root / 'axis-lab').mkdir(parents=True, mode=0o700)
                 agent = sp.Popen(['unshare', '-nm', 'sh', '-ec',
                     'mount --make-rprivate / && mount -t tmpfs tmpfs /run && exec "$@"',
                     'sh', sys.executable, '-B', str(Path(__file__).with_name('node_adapter.py')),
-                    tmp, name, axis, f'10.77.0.{n}/32', '51820'])
+                    root, name, axis, f'10.77.0.{n}/32', '51820', *(['--ssh'] if remote else [])])
                 agents.append(agent)
-                directory = lab / name
+                directory = root / 'axis-lab' / name
                 for _ in range(100):
                     if (directory / 'agent.sock').exists():
                         break
@@ -50,7 +53,10 @@ def four_nodes(axis):
             def probe(i,j):
                 return sp.run(['nsenter','-t',str(agents[i].pid),'-n','ping','-q','-c','3','-W','1',
                                peers[j]['address'].split('/')[0]],stdout=sp.DEVNULL,stderr=sp.DEVNULL).returncode
-            yield Path(tmp), peers, probe
+            if remote:
+                yield Path(tmp), peers, agents
+            else:
+                yield Path(tmp), peers, probe
         finally:
             for p in agents:
                 p.terminate()

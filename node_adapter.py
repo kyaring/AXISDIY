@@ -52,7 +52,7 @@ def isolated():
         os.close(fd)
 
 
-def serve(root, node, axis, address, port):
+def serve(root, node, axis, address, port, remote=False):
     lab = Path(root).resolve() / 'axis-lab'
     directory = lab / label(node)
     if not isolated():
@@ -100,9 +100,16 @@ def serve(root, node, axis, address, port):
             cli('peer', 'remove', profile, key)
         for peer in state['peers']:
             other = lab / label(peer['name'])
-            public = other / 'axlab.conf.pub'
+            if remote:
+                cache = directory / 'materials' / other.name
+                public = cache / 'peer.pub'
+            else:
+                public = other / 'axlab.conf.pub'
             if cli('fingerprint', public, capture=True).decode().strip() != peer['fingerprint']:
                 raise ValueError('card fingerprint mismatch')
+            if remote:
+                cli('peer', 'add', profile, public, cache / 'link.pair', peer['address'], peer['endpoint'])
+                continue
             pairdir = lab / 'pairs' / min(node, other.name) / max(node, other.name)
             pairdir.mkdir(parents=True, exist_ok=True)
             pair = pairdir / 'link.pair'
@@ -136,7 +143,7 @@ def serve(root, node, axis, address, port):
         while True:
             conn, _ = server.accept()
             with conn:
-                conn.settimeout(5)
+                conn.settimeout(30 if remote else 5)
                 try:
                     state = json.loads(conn.makefile('rb', buffering=0).readline(65537))
                     if (type(state['enabled']) is not bool or type(state['version']) is not int
@@ -149,7 +156,7 @@ def serve(root, node, axis, address, port):
                         if (route.network.prefixlen != route.max_prefixlen or label(peer['name']) == node
                                 or not re.fullmatch(r'[A-Za-z0-9.:\[\]-]+:[0-9]{1,5}', peer['endpoint'])):
                             raise ValueError('invalid peer')
-                    if state != current or (state['enabled'] and engine.poll() is not None):
+                    if state != current or (state['enabled'] and state['peers'] and (engine is None or engine.poll() is not None)):
                         try:
                             configure(state)
                         except Exception:
@@ -170,4 +177,4 @@ def serve(root, node, axis, address, port):
 
 
 if __name__ == '__main__':
-    serve(*sys.argv[1:5], int(sys.argv[5]))
+    serve(*sys.argv[1:5], int(sys.argv[5]), remote=sys.argv[6:] == ['--ssh'])

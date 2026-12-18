@@ -103,6 +103,32 @@ class Control:
         db.commit()
 
     def _sync(self, db,s,name,actor):
+        inventory = json.loads((self.root / 'inventory.json').read_text())
+        transport = inventory.get('transport', 'local')
+        if transport not in ('local', 'ssh'):
+            raise ValueError('unknown transport')
+        if transport == 'ssh':
+            from ssh_transport import apply_group
+            keys = [k for k in s['operations'][name] if s['status'][k] != 'confirmed']
+            if not keys:
+                return s
+            try:
+                apply_group(inventory['nodes'], {k: s['desired'][k] for k in keys})
+            except Exception:
+                previous = {k: s['confirmed'].get(k, dict(version=0, enabled=False, address=None, peers=[]))
+                            for k in keys}
+                try:
+                    apply_group(inventory['nodes'], previous)
+                    result = 'rolled_back'
+                except Exception:
+                    result = 'rollback_failed'
+            else:
+                s['confirmed'].update({k: s['desired'][k] for k in keys})
+                result = 'confirmed'
+            s['status'].update(dict.fromkeys(keys, result))
+            for key in keys:
+                self._save(db,s,actor,'apply',key,result)
+            return s
         import node_adapter
         for key in s['operations'][name]:
             if s['status'][key]=='confirmed':
