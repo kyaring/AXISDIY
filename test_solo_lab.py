@@ -100,7 +100,9 @@ def lab(axis, tmp, stack, enroll=False, sc=False):
     before = baseline()
     print('before', before, flush=True)
     if sc:
-        if os.environ.get('SC_TEST_DIRECT') == '1':
+        if os.environ.get('SC_TEST_TCP') == '1':
+            from test_tcp_network import exercise
+        elif os.environ.get('SC_TEST_DIRECT') == '1':
             from test_direct_network import exercise
         else:
             from test_sc_network import exercise

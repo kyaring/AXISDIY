@@ -48,4 +48,4 @@ S 的 endpoint 是自身 IPv4/IPv6 地址，官方 hub 固定 TCP/UDP 42421。C 
 
 边界：当前仅 UDP 授权；WAN Mesh 上游限17成员，少于2成员不启动。签名 roster 中成员地址与公开密钥对成员可见，同一部署不提供 roster 元数据的租户隔离；跨用户数据授权仍默认拒绝。测试使用真实 Linux namespace、动态 masquerade、禁止未映射 WAN INPUT 的两台独立 NAT，没有 DNAT/静态端口转发。默认无 INPUT 丢弃的早期测试出现端口映射冲突；不承诺对称 NAT 或所有防火墙均可打洞。失败必须保持无中继。
 
-TCP 下一卡可复用身份绑定、签名配置/租约、端侧源认证和撤销确认；需实现真实 TCP 直连路径及协议对应 ACL，不能恢复 F/X 中继。
+卡9已增加独立认证 peer TCP 路径，配置、限制及隔离证据见 [卡9](sc-tasks/9.md)。构建须同时保留 axis_peer_tcp.py 和 axis_peer_tcp.inc；增加 transport.h 原始哈希校验。以上二进制哈希为卡8历史产物。当前内层 ACL 仍仅授权 UDP；TCP 外层不改变业务授权范围。

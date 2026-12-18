@@ -1,0 +1,65 @@
+"""Fixed upstream transport adaptation; all inputs verified by axis_direct_patch."""
+from pathlib import Path
+
+
+def replace(text, old, new):
+    if text.count(old) != 1:
+        raise ValueError("peer TCP patch context not unique: " + old[:80])
+    return text.replace(old, new, 1)
+
+
+def transform(name, text):
+    if name == 'main.c':
+        return replace(text, '    if (argc < 2 || !strcmp(argv[1], "--help")) {',
+                       '    if (argc == 2 && !strcmp(argv[1], "--peer-tcp-version")) {\n        puts("axis-peer-tcp-v1");\n        return 0;\n    }\n    if (argc < 2 || !strcmp(argv[1], "--help")) {')
+    if name == 'transport.h':
+        text = replace(text, 'CHANNELS = 2 * FAMILIES + LIMIT + CONNECTIONS',
+                       'CHANNELS = 2 * FAMILIES + LIMIT + CONNECTIONS + 1')
+        text = replace(text, 'int fd, f, active, fail;', 'int fd, f, active, fail, purpose, ready;\n    int64_t ping;')
+        return text + '\nint peer_send(int, const void *, size_t);\n'
+    if name == 'node.c':
+        return replace(text, '        if (l->active >= 0)\n            send_udp',
+                       '        if (peer_send(i, b + 32, n))\n            continue;\n        if (l->active >= 0)\n            send_udp')
+    if name != 'transport.c':
+        return text
+    text = replace(text, '    axis_device_free(&s->dev);', '    int control = !s->purpose;\n    axis_device_free(&s->dev);')
+    text = replace(text, '    if (local_id >= 0) {\n        retry_at', '    if (local_id >= 0 && control) {\n        retry_at')
+    text = replace(text, '        // Bind both login signatures', '''        if (s->purpose) {
+            if (peer) {
+                int i = lookup(peer->hs.pub);
+                if (i < 0 || i == local_id || (s->remote && s->remote != peer) ||
+                    (!s->remote && i >= local_id))
+                    return 0;
+                for (int j = 1; j < slots; j++)
+                    if (streams + j != s && streams[j].active && !streams[j].fail &&
+                        streams[j].peer == i)
+                        return 0;
+                s->remote = peer;
+                s->peer = i;
+            }
+            emit(s, &out);
+            return 1;
+        }
+        // Bind both login signatures''')
+    text = replace(text, '    if (local_id < 0)\n        hub_frame', '''    if (s->purpose) {
+        if (q[8] == 'P' && b.len == 41 && !memcmp(q + 9, digest, 32)) {
+            if (!s->ready)
+                printf("%s TCP direct authenticated\\n", network->nodes[s->peer].ip);
+            s->ready = 1;
+        } else if (q[8] == 'D' && s->ready && b.len > 9 && b.len <= 2057) {
+            send(tunnel_fd(s->peer), q + 9, b.len - 9, 0);
+        } else {
+            return 0;
+        }
+        s->deadline = now + 8000;
+        return 1;
+    }
+    if (local_id < 0)
+        hub_frame''')
+    text = replace(text, 'void wan(const Policy *p,', Path(__file__).with_name('axis_peer_tcp.inc').read_text() + '\nvoid wan(const Policy *p,')
+    text = replace(text, 'slots = server ? CONNECTIONS : 1;', 'slots = CONNECTIONS;')
+    text = replace(text, '        node_init();', '        node_init();\n        peer_init();')
+    text = replace(text, '            node_tick();', '            node_tick();\n            peer_tick();')
+    text = replace(text, '        if (poll(pf, n, delay) < 0)', '        int peer_poll = n;\n        pf[n++] = (struct pollfd){peer_listener, POLLIN, 0};\n        if (poll(pf, n, delay) < 0)')
+    text = replace(text, '        now = millis();\n        for (int i = 0;', '        now = millis();\n        if (pf[peer_poll].revents & POLLIN)\n            peer_accept();\n        for (int i = 0;')
+    return text

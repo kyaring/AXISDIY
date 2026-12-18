@@ -50,6 +50,10 @@ class Mesh:
         identity = sp.check_output([self.axis,'--direct-only-version'],timeout=5).decode().strip()
         if identity != 'axis-sc-direct-v1 5ca205db17a9e54ab84880f65a8f98a51dd68493':
             raise ValueError('requires the pinned direct-only Mesh build')
+        if os.environ.get('AXIS_PEER_TCP_PORT') or os.environ.get('AXIS_PEER_TCP_FILE'):
+            capability = sp.check_output([self.axis, '--peer-tcp-version'],timeout=5).decode().strip()
+            if capability != 'axis-peer-tcp-v1':
+                raise ValueError('requires the peer TCP capable direct-only Mesh build')
         self.proc = None
         self.state = None
         self.output = None

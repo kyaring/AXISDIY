@@ -48,6 +48,8 @@ def patch(root):
             ("    relay = only;", '    CHECK(!only, "direct-only build rejects relay-only");\n    relay = 0;'),
         ],
     }
+    from axis_peer_tcp import transform
+    changes["transport.h"] = []
     pending = []
     for filename, replacements in changes.items():
         path = root / "mesh/native" / filename
@@ -59,11 +61,12 @@ def patch(root):
             if old not in content:
                 raise ValueError("missing patch context: " + filename)
             content = content.replace(old, new)
-        pending.append((path, content))
+        pending.append((path, transform(filename, content)))
     for path, content in pending:
         path.write_text(content)
 
 
 HASHES = {"main.c": '7697ba32bec9e3b245cb850147b445d21b3bcefe9b1f88262936c268f97b56ec', 'node.c': 'e85cb463bc89b21d8e4db360ec68ba614c72d56ebea026aeb918b38d48d7e267', 'hub.c': '273ecf107cf550aa3dbc09fc5d1ad178385847fc3ff2ffe2c29f04fd1da64894', 'transport.c': 'a58f8c5d72118eed6476c7aab7f1b52f6eba85543711255de853f1d654797048'}
+HASHES["transport.h"] = "c86f8f2b77fcd7cebad8b0cd6dad5a225a4fd7843e9b99b2f1a4eeb56607d166"
 if __name__ == "__main__":
     patch(sys.argv[1])
