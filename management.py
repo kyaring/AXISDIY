@@ -179,7 +179,11 @@ def main():
         parser.add_argument('--' + option, required=True, type=Path)
     parser.add_argument('--bind', default='127.0.0.1')
     parser.add_argument('--port', default=8443, type=int)
+    parser.add_argument('--sc', action='store_true', help='serve the S/C registration and device console')
     args = parser.parse_args()
+    if args.sc:
+        from sc_web import serve
+        return serve(args)
     passwords = [os.environ.pop('AXIS_' + role + '_PASSWORD', '') for role in ('ADMIN', 'READER')]
     if min(map(len, passwords)) < 16 or passwords[0] == passwords[1]:
         parser.error('set distinct AXIS_ADMIN_PASSWORD and AXIS_READER_PASSWORD of at least 16 characters')
