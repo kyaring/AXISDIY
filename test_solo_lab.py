@@ -47,7 +47,7 @@ def run(*args, ns=None, data=None):
     return sp.check_output(cmd + list(args), text=True, input=data, timeout=10).strip()
 
 
-def lab(axis, tmp, stack, enroll=False):
+def lab(axis, tmp, stack, enroll=False, sc=False):
     def launch(ns, *args):
         proc = sp.Popen(['ip', 'netns', 'exec', ns, *args])
         def stop():
@@ -99,6 +99,11 @@ def lab(axis, tmp, stack, enroll=False):
 
     before = baseline()
     print('before', before, flush=True)
+    if sc:
+        from test_sc_network import exercise
+        exercise(axis,tmp,launch,run)
+        assert baseline() == before
+        return
     hosts = ('vps', *clients)
     if enroll:
         from concurrent.futures import ThreadPoolExecutor
@@ -242,4 +247,4 @@ if __name__ == '__main__':
             sys.exit('use unshare -Urnm')
         os.umask(0o077)
         with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
-            lab(Path(sys.argv[1]).resolve(), Path(tmp), stack, sys.argv[2:] == ['--enroll'])
+            lab(Path(sys.argv[1]).resolve(), Path(tmp), stack, sys.argv[2:] == ['--enroll'], sys.argv[2:] == ['--sc'])

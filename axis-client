@@ -10,6 +10,8 @@ from pathlib import Path
 import socket
 import ssl
 import sys
+import subprocess
+import shutil
 import tempfile
 import time
 from urllib.parse import urlsplit
@@ -77,6 +79,8 @@ def up(opt):
     def prove(route, **fields):
         return post(route,signed(key,route,challenge=post('challenge',{})['challenge'],**fields))
 
+    engine = None
+    material_registered = False
     delay = 1
     while True:
         try:
@@ -89,6 +93,12 @@ def up(opt):
                 prove('enroll',name=opt.name,token=opt.token)
                 result = prove('sync',device=None)
             opt.token = None
+            if opt.axis and engine is None and result.get('network_protocol') == 1:
+                from sc_network import Engine
+                engine = Engine(root/'network', opt.axis)
+            if engine and not material_registered and not result['device']['revoked']:
+                result = prove('material', device=result['device']['id'], card=engine.card)
+                material_registered = True
             version = result['version']
             if type(version) is not int or version < previous.get('version',0):
                 raise ValueError('configuration version rollback')
@@ -98,13 +108,19 @@ def up(opt):
             if current != previous:
                 save(binding,json.dumps(current).encode())
                 previous = current
-            if opt.once:
+            if engine:
+                if opt.once and result['config'].get('peers'):
+                    raise ValueError('active AXIS links require continuous synchronization')
+                engine.apply(result['config'])
+                if version:
+                    prove('ack',device=result['device']['id'],version=version)
+            if opt.once or result['device']['revoked']:
                 return
             delay = 1
             time.sleep(opt.interval)
         except (PermissionError,ssl.SSLCertVerificationError):
             raise
-        except (OSError,http.client.HTTPException):
+        except (OSError,http.client.HTTPException,subprocess.SubprocessError):
             if opt.once:
                 raise
             time.sleep(delay)
@@ -118,6 +134,7 @@ if __name__ == '__main__':
     parser.add_argument('--server')
     parser.add_argument('--server-file',type=Path,default=Path('/etc/axis-client/server'))
     parser.add_argument('--state',type=Path,default=Path.home()/'.local/state/axis-client')
+    parser.add_argument('--axis',default=shutil.which('axis'))
     parser.add_argument('--ca')
     parser.add_argument('--name',default=socket.gethostname())
     parser.add_argument('--token',nargs='?',const='-')

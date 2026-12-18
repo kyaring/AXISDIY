@@ -176,11 +176,23 @@ class Server(HTTPServer):
 def main():
     parser = argparse.ArgumentParser()
     for option in ('root', 'cert', 'key'):
-        parser.add_argument('--' + option, required=True, type=Path)
+        parser.add_argument('--' + option, required=option=='root', type=Path)
     parser.add_argument('--bind', default='127.0.0.1')
     parser.add_argument('--port', default=8443, type=int)
     parser.add_argument('--sc', action='store_true', help='serve the S/C registration and device console')
+    parser.add_argument('--sc-agent',action='store_true')
+    parser.add_argument('--axis',type=Path)
+    parser.add_argument('--network-state',type=Path)
+    parser.add_argument('--endpoint')
     args = parser.parse_args()
+    if args.sc_agent:
+        if not (args.axis and args.endpoint and args.network_state):
+            parser.error('--sc-agent requires --axis, --endpoint and --network-state')
+        from sc_network import worker
+        os.umask(0o077)
+        return worker(args.root,args.network_state,args.axis,args.endpoint)
+    if not (args.cert and args.key):
+        parser.error('HTTPS requires --cert and --key')
     if args.sc:
         from sc_web import serve
         return serve(args)

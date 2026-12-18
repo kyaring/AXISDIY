@@ -14,6 +14,7 @@ from urllib.parse import parse_qs
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from sc_identity import message
+from sc_network import schema, change
 from control import Registry
 from management import Handler, Server, digest, show
 
@@ -26,6 +27,7 @@ class Accounts(Registry):
     def __init__(self, root):
         super().__init__(root)
         with self.transaction() as db:
+            schema(db)
             db.execute("""CREATE TABLE IF NOT EXISTS sc_accounts(
                 owner TEXT PRIMARY KEY REFERENCES sc_users(id), salt BLOB NOT NULL,
                 verifier BLOB NOT NULL, role TEXT NOT NULL)""")
@@ -48,6 +50,10 @@ class Accounts(Registry):
         fields = dict(fields)
         signature = base64.b64decode(fields.pop('signature'), validate=True)
         required = {'token', 'name'} if operation == 'enroll' else {'device'}
+        if operation == 'material':
+            required.add('card')
+        if operation == 'ack':
+            required.add('version')
         if set(fields) != required | {'challenge', 'public_key'}:
             raise ValueError
         nonce = fields['challenge']
@@ -67,12 +73,27 @@ class Accounts(Registry):
                 raise PermissionError
             if operation == 'enroll':
                 return self._redeem(db, fields['token'], fields['name'], fingerprint)
-            device = db.execute("SELECT * FROM sc_devices WHERE fingerprint=? AND revoked=0 AND legacy_role IS NULL",
+            device = db.execute("SELECT * FROM sc_devices WHERE fingerprint=? AND (revoked=0 OR id IN (SELECT device FROM sc_retired)) AND legacy_role IS NULL",
                                 (fingerprint,)).fetchone()
             if not device or fields['device'] not in (None, device['id']):
                 raise PermissionError
             cfg = db.execute('SELECT version,config FROM sc_configs WHERE device=?',(device['id'],)).fetchone()
-            return dict(device=dict(device),version=cfg[0] if cfg else 0,
+            if device['revoked'] and operation == 'material':
+                raise PermissionError
+            if operation == 'material':
+                card = fields['card']
+                if not 0 < len(base64.b64decode(card, validate=True)) <= 16384:
+                    raise ValueError
+                if db.execute('INSERT OR IGNORE INTO sc_material(device,card) VALUES(?,?)',(device['id'],card)).rowcount:
+                    db.execute('UPDATE sc_policy SET desired=desired+1')
+                if not db.execute('SELECT 1 FROM sc_material WHERE device=? AND card=?',(device['id'],card)).fetchone():
+                    raise PermissionError
+            if operation == 'ack':
+                if type(fields['version']) is not int or not cfg or fields['version'] != cfg[0]:
+                    return {'confirmed':False}
+                db.execute('UPDATE sc_material SET applied=? WHERE device=?',(cfg[0],device['id']))
+                return {'confirmed':True}
+            return dict(device=dict(device),network_protocol=1,version=cfg[0] if cfg else 0,
                         config=json.loads(cfg[1]) if cfg else {})
 
     def signup(self, owner, password, role='user'):
@@ -142,7 +163,12 @@ class Console(Handler):
                 users = [dict(r) for r in db.execute('SELECT owner,role FROM sc_accounts')]
                 if self.path == '/api/admin/users':
                     return self.json_page(200, users)
-                return self.page(200, show(users))
+                status = [dict(r) for r in db.execute('SELECT d.id,d.owner,d.name,d.address,d.revoked,c.version AS desired,m.applied FROM sc_devices d LEFT JOIN sc_configs c ON c.device=d.id LEFT JOIN sc_material m ON m.device=d.id WHERE legacy_role IS NULL')]
+                body = show(users) + show(status) + show(dict(db.execute('SELECT desired,applied FROM sc_policy').fetchone()))
+                body += show([dict(r) for r in db.execute('SELECT * FROM sc_grants')])
+                inputs = ('<label>源设备 ID<input name="src" required></label><label>目标设备 ID<input name="dst" required></label>'
+                          '<select name="proto"><option>tcp</option><option>udp</option></select><label>目标端口<input name="port" required></label>')
+                return self.page(200, body+self.form(s,'admin/grant',inputs,'授权')+self.form(s,'admin/revoke',inputs,'撤销')+self.form(s,'admin/retire','<label>设备 ID<input name="device" required></label>','撤销设备'))
             if self.path == '/devices':
                 body = show(self.server.store.devices(db, owner)) + self.form(s, 'tokens', '', '领取入网 token')
                 for row in db.execute('SELECT id FROM sc_tokens WHERE owner=? AND expires>? AND consumed IS NULL AND withdrawn IS NULL', (owner, int(time.time()))):
@@ -163,7 +189,7 @@ class Console(Handler):
                 raise ValueError
             body = self.rfile.read(size).decode()
             store = self.server.store
-            if self.path in ('/api/challenge','/api/enroll','/api/sync'):
+            if self.path in ('/api/challenge','/api/enroll','/api/sync','/api/material','/api/ack'):
                 fields = json.loads(body)
                 if self.headers.get_content_type() != 'application/json' or not isinstance(fields,dict):
                     raise ValueError
@@ -196,7 +222,20 @@ class Console(Handler):
                 raise PermissionError
             owner = s['user']
             with store.transaction() as db:
-                if self.path == '/tokens':
+                if self.path in ('/admin/grant','/admin/revoke','/admin/retire'):
+                    if db.execute('SELECT role FROM sc_accounts WHERE owner=?',(owner,)).fetchone()[0] != 'admin':
+                        raise PermissionError
+                    if self.path == '/admin/retire':
+                        device = int(fields['device'])
+                        if not db.execute('SELECT 1 FROM sc_devices WHERE id=? AND legacy_role IS NULL',(device,)).fetchone():
+                            raise ValueError
+                        if db.execute('INSERT OR IGNORE INTO sc_retired VALUES(?)',(device,)).rowcount:
+                            db.execute('DELETE FROM sc_grants WHERE src=? OR dst=?',(device,device))
+                            db.execute('UPDATE sc_policy SET desired=desired+1')
+                    else:
+                        change(db,fields,self.path == '/admin/grant')
+                    # Send the redirect after committing the requested policy.
+                elif self.path == '/tokens':
                     token = secrets.token_urlsafe(32)
                     db.execute('INSERT INTO sc_tokens(owner,hash,expires) VALUES(?,?,?)',
                                (owner,digest(token),int(time.time())+300))
@@ -208,7 +247,7 @@ class Console(Handler):
                     return self.page(404, '页面不存在')
             if self.path == '/tokens':
                 return self.page(201, f'<code>{token}</code>')
-            self.page(303, '', [('Location','/devices')])
+            self.page(303, '', [('Location','/admin' if self.path.startswith('/admin/') else '/devices')])
         except PermissionError:
             self.page(403, '权限不足或凭据失效')
         except (ValueError, TypeError, AttributeError, KeyError, sqlite3.IntegrityError):
