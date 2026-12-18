@@ -26,4 +26,4 @@ Web 使用低权限账户。网络代理和设备同步进程需有管理所在�
 
 卸载前在管理员页撤销设备，等待 VPS 和在线设备确认，离线设备恢复连接后完成清理。核对 axis0 和隧道路由已清理后删除该机安装的 axis-client；单独处理其私有身份目录。卸载 S 前先撤销全部设备并等待确认，然后停止网络代理和 Web 并移除 axis-server。
 
-[卡 5 验收记录](sc-tasks/5.md) · [实施索引](sc-tasks/README.md)
+[当前预览部署及验收](sc-tasks/6-preview-acceptance.md) · [卡 5 验收记录](sc-tasks/5.md) · [实施索引](sc-tasks/README.md)

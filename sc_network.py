@@ -179,7 +179,7 @@ def worker(root, network_state, axis, endpoint):
     network_state.mkdir(mode=0o700,parents=True,exist_ok=True)
     with (network_state/'lock').open('a') as lock:
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-        if Path('/sys/class/net/axis0').exists():
+        if any(link['ifname'] == 'axis0' for link in json.loads(sp.check_output(['ip','-j','link','show']))):
             raise RuntimeError('axis0 already belongs to another deployment')
         engine = Engine(network_state,axis)
         while True:

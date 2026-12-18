@@ -128,7 +128,7 @@ class Console(Handler):
         self.send_response(status)
         for key, value in [*extra, ('Content-Type','text/html; charset=utf-8'),
                            ('Content-Security-Policy',view.CSP), ('Cache-Control','no-store'),
-                           ('X-Content-Type-Options','nosniff'), ('Referrer-Policy','no-referrer'),
+                           ('X-Content-Type-Options','nosniff'), ('Referrer-Policy','same-origin'),
                            ('Content-Length',str(len(data)))]:
             self.send_header(key,value)
         self.end_headers()
