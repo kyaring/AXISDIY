@@ -44,3 +44,5 @@
 每阶段提交可复现的版本、环境、操作、原始计数与失败项。实现前核对上游协议、命令输出接口和再分发许可。此项目登记在本机 Orca；外部托管地址待指定。
 
 资料：[AXIS v13 发布](https://github.com/Zichao-xu/AXIS/releases/tag/v13) · [上游仓库](https://github.com/Zichao-xu/AXIS)。现网实测与回退记录见 wjy 本地 /var/lib/deva/workspace/docs/AXIS-三节点组网与路由器接入.md。
+
+[S/C 产品规格](SC-PRODUCT.md) · [任务卡索引](sc-tasks/README.md)
