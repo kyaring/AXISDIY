@@ -47,13 +47,14 @@ def run(*args, ns=None, data=None):
     return sp.check_output(cmd + list(args), text=True, input=data, timeout=10).strip()
 
 
-def lab(axis, tmp, stack):
+def lab(axis, tmp, stack, enroll=False):
     def launch(ns, *args):
         proc = sp.Popen(['ip', 'netns', 'exec', ns, *args])
         def stop():
             proc.terminate()
             proc.wait(timeout=5)
         stack.callback(stop)
+        return proc
 
     run('mount', '--make-rprivate', '/')
     run('mount', '-t', 'tmpfs', 'tmpfs', '/run')
@@ -99,26 +100,76 @@ def lab(axis, tmp, stack):
     before = baseline()
     print('before', before, flush=True)
     hosts = ('vps', *clients)
-    profiles = {}
-    for i, node in enumerate(hosts, 1):
-        directory = tmp / node
-        directory.mkdir()
-        profile = directory / 'axis0.conf'
-        profiles[node] = profile
-        run(axis, 'init', profile, ns=node)
-        with profile.open('a') as out:
-            out.write(f'\nAddress = 10.77.0.{i}/32\nListenPort = 51820\nLanes = 1\n')
-    for i, node in enumerate(clients, 2):
-        pair = tmp / f'{node}.pair'
-        profile = profiles[node]
-        vps = profiles['vps']
-        run(axis, 'pair', profile, str(vps)+'.pub', pair, ns=node)
-        run(axis, 'peer', 'add', vps, str(profile)+'.pub', pair, f'10.77.0.{i}/32', ns='vps')
-        remote = 5-i
-        run(axis, 'peer', 'add', profile, str(vps)+'.pub', pair,
-            f'10.77.0.{remote}/32', '192.0.2.1:51820', ns=node)
-        with profile.open('a') as out:
-            out.write('\nPersistentKeepalive = 1\n')
+    if enroll:
+        from concurrent.futures import ThreadPoolExecutor
+        cli = str(Path(script).with_name('solo_enroll.py'))
+        ca, tlskey = tmp/'control.pem', tmp/'control.key'
+        run('openssl','req','-x509','-newkey','rsa:2048','-nodes','-days','1',
+            '-subj','/CN=control','-addext','subjectAltName=IP:192.0.2.1','-keyout',tlskey,'-out',ca)
+        def args(n, *a):
+            return [sys.executable,'-B',cli,'--root',tmp/n,'--axis',axis,'--ca',ca,
+                    '--url','https://192.0.2.1:8444',*a]
+        def cmd(n,*a,data=None):
+            return run(*args(n,*a),ns=n,data=data)
+        def rejected(n,*a,data=None):
+            try:
+                cmd(n,*a,data=data)
+            except sp.CalledProcessError:
+                return
+            raise AssertionError('unexpected success')
+        def control():
+            proc = launch('vps', *args('vps','serve','192.0.2.1',ca,tlskey))
+            curl('home','--cacert',ca,'-X','GET','-o','/dev/null','-w','%{http_code}',
+                 '--no-fail','https://192.0.2.1:8444')
+            return proc
+        cmd('vps','init')
+        server = control()
+        expired = cmd('vps','invite','home','1')
+        fps = {n:cmd(n,'identity') for n in clients}
+        time.sleep(1.1)
+        rejected('home','register',data=expired)
+        for n in clients:
+            token = cmd('vps','invite',n,'120')
+            def attempt(_):
+                try:
+                    cmd(n,'register',data=token)
+                    return True
+                except sp.CalledProcessError:
+                    return False
+            with ThreadPoolExecutor(2) as pool:
+                assert sum(pool.map(attempt,range(2))) == 1
+            rejected(n,'register',data=token)
+            rejected('vps','approve',n,'0'*64)
+            rejected(n,'pull')
+            cmd('vps','approve',n,fps[n])
+        server.terminate()
+        server.wait(5)
+        control()
+        cmd('vps','vps-apply')
+        for n in clients:
+            cmd(n,'pull')
+            assert (tmp/n/'version').read_text() == '2'
+    else:
+        profiles = {}
+        for i, node in enumerate(hosts, 1):
+            directory = tmp / node
+            directory.mkdir()
+            profile = directory / 'axis0.conf'
+            profiles[node] = profile
+            run(axis, 'init', profile, ns=node)
+            with profile.open('a') as out:
+                out.write(f'\nAddress = 10.77.0.{i}/32\nListenPort = 51820\nLanes = 1\n')
+        for i, node in enumerate(clients, 2):
+            pair = tmp / f'{node}.pair'
+            profile = profiles[node]
+            vps = profiles['vps']
+            run(axis, 'pair', profile, str(vps)+'.pub', pair, ns=node)
+            run(axis, 'peer', 'add', vps, str(profile)+'.pub', pair, f'10.77.0.{i}/32', ns='vps')
+            remote = 5-i
+            run(axis, 'peer', 'add', profile, str(vps)+'.pub', pair,
+                f'10.77.0.{remote}/32', '192.0.2.1:51820', ns=node)
+            with profile.open('a') as out:
+                out.write('\nPersistentKeepalive = 1\n')
     run('sysctl', '-qw', 'net.ipv4.ip_forward=1', ns='vps')
     run('nft', '-f', '-', ns='vps', data="""table ip solo {
  chain forward { type filter hook forward priority 0; policy drop;
@@ -128,8 +179,17 @@ def lab(axis, tmp, stack):
  }
 }
 """)
+    def engine_args(node):
+        # Each simulated host owns its AXIS management socket directory.
+        return ['unshare','-m','--propagation','private','sh','-ec',
+                'mount -t tmpfs tmpfs /run/axis && exec "$@"','sh',*args(node,'run')]
+    if enroll:
+        Path('/run/axis').mkdir(exist_ok=True)
     for n in hosts:
-        launch(n, axis.with_name('axis-tun'), '-f', profiles[n])
+        if enroll:
+            process = launch(n,*engine_args(n))
+        else:
+            launch(n, axis.with_name('axis-tun'), '-f', profiles[n])
     cert, key = tmp/'cert.pem', tmp/'key.pem'
     run('openssl','req','-x509','-newkey','rsa:2048','-nodes','-days','1','-subj','/CN=home.test',
         '-addext','subjectAltName=DNS:home.test','-keyout',key,'-out',cert)
@@ -139,6 +199,23 @@ def lab(axis, tmp, stack):
         return curl(n, '--cacert', cert, '--resolve', f'home.test:{port}:10.77.0.2', f'https://home.test:{port}/proof')
     assert https('home', 9443) == 'axis-home-proof'
     assert https('mobile', 8443) == 'axis-home-proof'
+    if enroll:
+        process.terminate()
+        process.wait(5)
+        cmd('mobile','pull')
+        launch('mobile',*engine_args('mobile'))
+        for _ in range(100):
+            if 'axis0' in run('ip','-br','addr',ns='mobile'):
+                break
+            time.sleep(0.05)
+        assert https('mobile',8443) == 'axis-home-proof'
+        run('ip','link','set','eth0','down',ns='mobile')
+        rejected('mobile','pull')
+        run('ip','link','set','eth0','up',ns='mobile')
+        run('ip','route','replace','default','via','10.8.2.1',ns='mobile')
+        cmd('mobile','pull')
+        assert cmd('mobile','identity') == fps['mobile']
+        assert https('mobile',8443) == 'axis-home-proof'
     try:
         https('mobile', 9443)
     except sp.CalledProcessError as err:
@@ -162,4 +239,4 @@ if __name__ == '__main__':
             sys.exit('use unshare -Urnm')
         os.umask(0o077)
         with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
-            lab(Path(sys.argv[1]).resolve(), Path(tmp), stack)
+            lab(Path(sys.argv[1]).resolve(), Path(tmp), stack, sys.argv[2:] == ['--enroll'])
