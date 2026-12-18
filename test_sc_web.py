@@ -14,6 +14,8 @@ import tempfile
 import time
 from urllib.parse import urlencode
 
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from sc_identity import signed
 from sc_web import Accounts, digest
 
 
@@ -70,10 +72,18 @@ def run(root):
                 assert status==201
                 return re.search('<code>([^<]+)',body)[1]
             store = Accounts(root)
-            public = base64.b64encode(bytes(range(32))).decode()
+            identity = Ed25519PrivateKey.generate()
+            def proof(op, key=identity, **fields):
+                challenge = json.loads(request('/api/challenge',{},api=True)[1])['challenge']
+                return signed(key,op,challenge=challenge,**fields)
             def redeem(t):
-                return request('/api/enroll',dict(token=t,name='alice-only',public_key=public),api=True)
+                return request('/api/enroll',proof('enroll',token=t,name='alice-only'),api=True)
             token = issue()
+            forged = proof('enroll',token=token,name='forged')
+            forged['name'] = 'changed'
+            assert request('/api/enroll',forged,api=True)[0]==403
+            unsigned = dict(token=token,name='unsigned',public_key=forged['public_key'])
+            assert request('/api/enroll',unsigned,api=True)[0]==400
             with concurrent.futures.ThreadPoolExecutor(4) as pool:
                 results = list(pool.map(redeem,[token]*4))
             assert sorted(r[0] for r in results)==[201,403,403,403]
@@ -93,13 +103,56 @@ def run(root):
             assert request('/withdraw',dict(id=tid,csrf=ca),a)[0]==303 and redeem(withdrawn)[0]==403
             race = issue()
             def compete(i):
-                try:
-                    store.redeem(race,'race',base64.b64encode(bytes([i])*32).decode())
-                    return 1
-                except PermissionError:
-                    return 0
+                return request('/api/enroll',proof('enroll',Ed25519PrivateKey.generate(),
+                               token=race,name='race'),api=True)[0]
             with concurrent.futures.ThreadPoolExecutor(8) as pool:
-                assert sum(pool.map(compete,range(8)))==1
+                assert list(pool.map(compete,range(8))).count(201)==1
+            sync = proof('sync',device=device['id'])
+            assert request('/api/sync',sync,api=True)[0]==200
+            assert request('/api/sync',sync,api=True)[0]==403
+            assert request('/api/sync',proof('sync',Ed25519PrivateKey.generate(),device=device['id']),api=True)[0]==403
+            origin = 'https://localhost:'+str(port)
+            default = root/'server'
+            default.write_text(origin)
+            for mode,args in [('explicit',['--server',origin]),('default',['--server-file',str(default)])]:
+                state = root/mode
+                cli = ['./axis-client','up','--ca',str(cert),'--state',str(state),'--once']
+                token_args = dict(input=issue()+'\n',text=True)
+                subprocess.run(cli+args+['--token'],check=True,**token_args)
+                binding = state/'binding.json'
+                first = json.loads(binding.read_text())
+                assert (state/'identity').stat().st_mode & 0o777 == 0o600
+                with store.transaction() as db:
+                    db.execute("INSERT INTO sc_configs VALUES(?,1,'{}')",(first['device']['id'],))
+                subprocess.run(cli,check=True)
+                second = json.loads(binding.read_text())
+                assert first['device']==second['device'] and second['version']==1
+                with store.transaction() as db:
+                    db.execute('UPDATE sc_configs SET version=0 WHERE device=?',(first['device']['id'],))
+                assert subprocess.run(cli,capture_output=True).returncode and json.loads(binding.read_text())==second
+            (state/'identity').unlink()
+            assert subprocess.run(cli,capture_output=True).returncode
+            subprocess.run(cli+['--token'],check=True,input=issue()+'\n',text=True)
+            fresh = json.loads(binding.read_text())
+            assert fresh['device']['id'] != second['device']['id']
+            parent_ns = os.environ.get('AXIS_PARENT_NETNS')
+            if parent_ns and parent_ns != os.readlink('/proc/self/ns/net'):
+                daemon = subprocess.Popen([arg for arg in cli if arg != '--once']+['--interval','1'])
+                try:
+                    subprocess.run(['ip','link','set','lo','down'],check=True)
+                    time.sleep(2)
+                    with store.transaction() as db:
+                        db.execute("INSERT INTO sc_configs VALUES(?,2,'{}')",(fresh['device']['id'],))
+                    subprocess.run(['ip','link','set','lo','up'],check=True)
+                    for _ in range(100):
+                        latest = json.loads(binding.read_text())
+                        if latest['version']==2:
+                            break
+                        time.sleep(.1)
+                    assert latest['version']==2 and latest['device']==fresh['device']
+                finally:
+                    daemon.terminate()
+                    daemon.wait(timeout=12)
             request('/unknown?token='+token)
             for secret in (token,old,withdrawn,race,password):
                 assert secret.encode() not in log.read_bytes()

@@ -11,6 +11,9 @@ import ssl
 import time
 from urllib.parse import parse_qs
 
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+from sc_identity import message
 from control import Registry
 from management import Handler, Server, digest, show
 
@@ -31,6 +34,47 @@ class Accounts(Registry):
                 hash BLOB UNIQUE NOT NULL, expires INTEGER NOT NULL, consumed INTEGER,
                 withdrawn INTEGER)""")
 
+            db.execute("CREATE TABLE IF NOT EXISTS sc_proofs(nonce TEXT PRIMARY KEY, expires INTEGER)")
+            db.execute("""CREATE TABLE IF NOT EXISTS sc_configs(
+                device INTEGER PRIMARY KEY REFERENCES sc_devices(id),
+                version INTEGER NOT NULL, config TEXT NOT NULL)""")
+        self.challenge_key = secrets.token_bytes(32)
+
+    def challenge(self):
+        value = f'{int(time.time())+60}.{secrets.token_hex(24)}'
+        return value + '.' + hmac.digest(self.challenge_key, value.encode(), 'sha256').hex()
+
+    def prove(self, operation, fields):
+        fields = dict(fields)
+        signature = base64.b64decode(fields.pop('signature'), validate=True)
+        required = {'token', 'name'} if operation == 'enroll' else {'device'}
+        if set(fields) != required | {'challenge', 'public_key'}:
+            raise ValueError
+        nonce = fields['challenge']
+        expiry, random, mac = nonce.split('.')
+        expected = hmac.digest(self.challenge_key, (expiry+'.'+random).encode(), 'sha256').hex()
+        if not hmac.compare_digest(mac, expected) or int(expiry) <= time.time():
+            raise PermissionError
+        raw = base64.b64decode(fields['public_key'], validate=True)
+        try:
+            Ed25519PublicKey.from_public_bytes(raw).verify(signature, message(operation, fields))
+        except InvalidSignature:
+            raise PermissionError from None
+        fingerprint = hashlib.sha256(raw).hexdigest()
+        with self.transaction() as db:
+            db.execute('DELETE FROM sc_proofs WHERE expires<=?', (int(time.time()),))
+            if not db.execute('INSERT OR IGNORE INTO sc_proofs VALUES(?,?)', (nonce,int(expiry))).rowcount:
+                raise PermissionError
+            if operation == 'enroll':
+                return self._redeem(db, fields['token'], fields['name'], fingerprint)
+            device = db.execute("SELECT * FROM sc_devices WHERE fingerprint=? AND revoked=0 AND legacy_role IS NULL",
+                                (fingerprint,)).fetchone()
+            if not device or fields['device'] not in (None, device['id']):
+                raise PermissionError
+            cfg = db.execute('SELECT version,config FROM sc_configs WHERE device=?',(device['id'],)).fetchone()
+            return dict(device=dict(device),version=cfg[0] if cfg else 0,
+                        config=json.loads(cfg[1]) if cfg else {})
+
     def signup(self, owner, password, role='user'):
         if not re.fullmatch(r'[a-zA-Z0-9_-]{1,64}', owner) or not 16 <= len(password) <= 256:
             raise ValueError
@@ -41,19 +85,15 @@ class Accounts(Registry):
             db.execute('INSERT INTO sc_networks VALUES(?,?)', (owner, '10.78.0.0/16'))
             db.execute('INSERT INTO sc_accounts VALUES(?,?,?,?)', (owner, salt, verifier, role))
 
-    def redeem(self, token, name, public_key):
-        raw = base64.b64decode(public_key, validate=True)
-        if len(raw) != 32:
-            raise ValueError
-        with self.transaction() as db:
-            now = int(time.time())
-            row = db.execute("""SELECT id,owner FROM sc_tokens WHERE hash=? AND expires>?
-                AND consumed IS NULL AND withdrawn IS NULL""", (digest(token), now)).fetchone()
-            if not row:
-                raise PermissionError
-            device = self.register(db, row['owner'], name, hashlib.sha256(raw).hexdigest())
-            db.execute('UPDATE sc_tokens SET consumed=? WHERE id=?', (now, row['id']))
-            return device
+    def _redeem(self, db, token, name, fingerprint):
+        now = int(time.time())
+        row = db.execute("""SELECT id,owner FROM sc_tokens WHERE hash=? AND expires>?
+            AND consumed IS NULL AND withdrawn IS NULL""", (digest(token), now)).fetchone()
+        if not row:
+            raise PermissionError
+        device = self.register(db, row['owner'], name, fingerprint)
+        db.execute('UPDATE sc_tokens SET consumed=? WHERE id=?', (now, row['id']))
+        return device
 
 
 CREDENTIALS = ('<label>用户名<input name="user" required></label>'
@@ -123,14 +163,15 @@ class Console(Handler):
                 raise ValueError
             body = self.rfile.read(size).decode()
             store = self.server.store
-            if self.path == '/api/enroll':
-                if self.headers.get_content_type() != 'application/json':
-                    raise ValueError
+            if self.path in ('/api/challenge','/api/enroll','/api/sync'):
                 fields = json.loads(body)
-                if not isinstance(fields, dict) or set(fields) != {'token', 'name', 'public_key'} or not all(isinstance(v,str) for v in fields.values()):
+                if self.headers.get_content_type() != 'application/json' or not isinstance(fields,dict):
                     raise ValueError
-                device = store.redeem(**fields)
-                return self.json_page(201, device)
+                if self.path == '/api/challenge':
+                    return self.json_page(200, {'challenge':store.challenge()})
+                operation = self.path.split('/')[-1]
+                result = store.prove(operation, fields)
+                return self.json_page(201 if operation == 'enroll' else 200, result)
             if self.headers.get_content_type() != 'application/x-www-form-urlencoded':
                 raise ValueError
             form = parse_qs(body, strict_parsing=True, max_num_fields=6)
@@ -170,7 +211,7 @@ class Console(Handler):
             self.page(303, '', [('Location','/devices')])
         except PermissionError:
             self.page(403, '权限不足或凭据失效')
-        except (ValueError, KeyError, sqlite3.IntegrityError):
+        except (ValueError, TypeError, AttributeError, KeyError, sqlite3.IntegrityError):
             self.page(400, '输入无效')
 
 

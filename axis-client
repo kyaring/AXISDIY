@@ -1,0 +1,134 @@
+#!/usr/bin/env python3
+"""Independent unprivileged S/C device synchronization client."""
+import argparse
+import fcntl
+import getpass
+import http.client
+import json
+import os
+from pathlib import Path
+import socket
+import ssl
+import sys
+import tempfile
+import time
+from urllib.parse import urlsplit
+
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from sc_identity import signed
+
+
+def save(path, data):
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+        tmp = Path(f.name)
+        try:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+            tmp.replace(path)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+
+def up(opt):
+    root = opt.state
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    lock = (root/'lock').open('a')
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    binding = root/'binding.json'
+    previous = json.loads(binding.read_bytes()) if binding.exists() else {}
+    server = opt.server or previous.get('server')
+    if not server:
+        server = opt.server_file.read_text().strip()
+    uri = urlsplit(server)
+    if uri.scheme != 'https' or not uri.hostname or uri.username or uri.password or uri.path not in ('','/') or uri.query or uri.fragment:
+        raise ValueError('expected an HTTPS origin')
+    if previous and previous['server'] != server:
+        raise ValueError('state already bound to a different server')
+    keypath = root/'identity'
+    if not keypath.exists():
+        if previous and not opt.token:
+            raise ValueError('missing device key; enrollment token required')
+        key = Ed25519PrivateKey.generate()
+        save(keypath,key.private_bytes(serialization.Encoding.Raw,serialization.PrivateFormat.Raw,
+                                       serialization.NoEncryption()))
+    key = Ed25519PrivateKey.from_private_bytes(keypath.read_bytes())
+    from sc_identity import public_text
+    if previous.get('public_key') != public_text(key):
+        previous = {}
+    ctx = ssl.create_default_context(cafile=opt.ca)
+
+    def post(route, fields):
+        conn = http.client.HTTPSConnection(uri.hostname,uri.port,context=ctx,timeout=10)
+        try:
+            conn.request('POST','/api/'+route,json.dumps(fields),{'Content-Type':'application/json'})
+            response = conn.getresponse()
+            if response.status == 403:
+                raise PermissionError('device or token rejected')
+            if response.status >= 500:
+                raise ConnectionError('server unavailable')
+            if response.status not in (200,201):
+                raise ValueError('invalid server response')
+            return json.loads(response.read())
+        finally:
+            conn.close()
+
+    def prove(route, **fields):
+        return post(route,signed(key,route,challenge=post('challenge',{})['challenge'],**fields))
+
+    delay = 1
+    while True:
+        try:
+            device = previous.get('device',{}).get('id')
+            try:
+                result = prove('sync',device=device)
+            except PermissionError:
+                if device or not opt.token:
+                    raise
+                prove('enroll',name=opt.name,token=opt.token)
+                result = prove('sync',device=None)
+            opt.token = None
+            version = result['version']
+            if type(version) is not int or version < previous.get('version',0):
+                raise ValueError('configuration version rollback')
+            if previous.get('version') == version and previous['config'] != result['config']:
+                raise ValueError('configuration changed without a version increment')
+            current = dict(result,server=server,public_key=public_text(key))
+            if current != previous:
+                save(binding,json.dumps(current).encode())
+                previous = current
+            if opt.once:
+                return
+            delay = 1
+            time.sleep(opt.interval)
+        except (PermissionError,ssl.SSLCertVerificationError):
+            raise
+        except (OSError,http.client.HTTPException):
+            if opt.once:
+                raise
+            time.sleep(delay)
+            delay = min(60,delay*2)
+
+
+if __name__ == '__main__':
+    os.umask(0o077)
+    parser = argparse.ArgumentParser()
+    parser.add_argument('command',choices=['up'])
+    parser.add_argument('--server')
+    parser.add_argument('--server-file',type=Path,default=Path('/etc/axis-client/server'))
+    parser.add_argument('--state',type=Path,default=Path.home()/'.local/state/axis-client')
+    parser.add_argument('--ca')
+    parser.add_argument('--name',default=socket.gethostname())
+    parser.add_argument('--token',nargs='?',const='-')
+    parser.add_argument('--once',action='store_true')
+    parser.add_argument('--interval',type=int,default=10)
+    args = parser.parse_args()
+    if args.interval < 1:
+        parser.error('interval must be positive')
+    if args.token == '-':
+        args.token = getpass.getpass('Token: ') if sys.stdin.isatty() else sys.stdin.readline().strip()
+    try:
+        up(args)
+    except (ValueError,OSError,http.client.HTTPException) as error:
+        sys.exit(str(error))
