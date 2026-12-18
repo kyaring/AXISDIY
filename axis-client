@@ -42,7 +42,8 @@ def up(opt):
     previous = json.loads(binding.read_bytes()) if binding.exists() else {}
     server = opt.server or previous.get('server')
     if not server:
-        server = opt.server_file.read_text().strip()
+        from sc_origin import SERVER
+        server = SERVER or opt.server_file.read_text().strip()
     uri = urlsplit(server)
     if uri.scheme != 'https' or not uri.hostname or uri.username or uri.password or uri.path not in ('','/') or uri.query or uri.fragment:
         raise ValueError('expected an HTTPS origin')

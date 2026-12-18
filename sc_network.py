@@ -103,7 +103,14 @@ class Engine:
                     pair.write_bytes(base64.b64decode(peer['pair'],validate=True))
                     routes = [str(ipaddress.IPv4Network(r)) for r in peer['routes']]
                     endpoint = [peer['endpoint']] if 'endpoint' in peer else []
-                    self.cli('peer','add',profile,card,pair,','.join(routes),*endpoint)
+                    self.cli('peer','add',profile,card,pair,routes[0],*endpoint)
+                    if len(routes) > 1:
+                        # v13 peer add accepts one CIDR; the profile accepts a list.
+                        lines = profile.read_text().splitlines()
+                        index = next(i for i in reversed(range(len(lines)))
+                                     if lines[i].partition('=')[0].strip() == 'AllowedIPs')
+                        lines[index] = 'AllowedIPs = ' + ', '.join(routes)
+                        profile.write_text('\n'.join(lines)+'\n')
                     if endpoint:
                         with profile.open('a') as out:
                             out.write('\nPersistentKeepalive = 1\n')

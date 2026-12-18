@@ -184,6 +184,8 @@ def main():
     parser.add_argument('--axis',type=Path)
     parser.add_argument('--network-state',type=Path)
     parser.add_argument('--endpoint')
+    from sc_origin import origin
+    parser.add_argument('--public-origin',type=origin)
     args = parser.parse_args()
     if args.sc_agent:
         if not (args.axis and args.endpoint and args.network_state):

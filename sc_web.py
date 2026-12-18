@@ -246,7 +246,9 @@ class Console(Handler):
                 else:
                     return self.page(404, '页面不存在')
             if self.path == '/tokens':
-                return self.page(201, f'<code>{token}</code>')
+                return self.page(201, f'<p>一次性 token：<code>{token}</code></p>'
+                                     f'<label>复制启动命令，运行后输入 token：'
+                                     f'<input readonly size="72" value="{self.server.join_command}"></label>')
             self.page(303, '', [('Location','/admin' if self.path.startswith('/admin/') else '/devices')])
         except PermissionError:
             self.page(403, '权限不足或凭据失效')
@@ -262,6 +264,9 @@ def serve(args):
     if not initialized:
         store.signup('admin', password, 'admin')
     with Server((args.bind,args.port), Console) as server:
+        from sc_origin import SERVER, origin
+        address = args.public_origin or SERVER or origin(f'https://{args.bind}:{server.server_port}')
+        server.join_command = 'axis-client up' + ('' if SERVER == address else ' --server '+address) + ' --token'
         server.sessions = {}
         server.store = store
         server.context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)

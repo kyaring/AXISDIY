@@ -2,6 +2,7 @@
 import os
 from pathlib import Path
 import re
+import shlex
 import signal
 import sqlite3
 import subprocess as sp
@@ -26,7 +27,15 @@ def exercise(axis,tmp,launch,run):
     py = [sys.executable,'-B']
     url = 'https://192.0.2.1:8443'
     password = 'local-test-secret-123'
-    launch('vps','env','AXIS_ADMIN_PASSWORD='+password,*py,'management.py','--sc','--root',root,'--key',key,'--cert',cert,'--bind','192.0.2.1')
+    release = tmp/'release'
+    builtin = os.environ.get('SC_TEST_BUILTIN') == '1'
+    run(*py,'sc-release.py',release,*(['--builtin-server',url] if builtin else []))
+    run('sh','-ec','cd "$1" && sha256sum -c SHA256SUMS','sh',release)
+    install = tmp/'installed'
+    install.mkdir()
+    server = install/'axis-server'
+    run('install','-m','755',release/'axis-server',server)
+    launch('vps','env','AXIS_ADMIN_PASSWORD='+password,server,'--public-origin',url,'--sc','--root',root,'--key',key,'--cert',cert,'--bind','192.0.2.1')
     Path('/run/axis').mkdir(exist_ok=True)
     mount = ['unshare','-m','--propagation','private','sh','-ec','mount -t tmpfs tmpfs /run/axis && exec "$@"','sh']
     fault = tmp/'fail'
@@ -35,38 +44,51 @@ def exercise(axis,tmp,launch,run):
     stub = shim/'sysctl'
     stub.write_text(f'#!/bin/sh\ntest ! -e "{fault}" && exec /usr/sbin/sysctl "$@"\n')
     stub.chmod(0o700)
-    launch('vps',*mount,'env','PATH='+str(shim)+':'+os.environ['PATH'],*py,'management.py','--sc-agent','--root',root,'--axis',axis,'--network-state',tmp/'hub','--endpoint','192.0.2.1:51820')
+    launch('vps',*mount,'env','PATH='+str(shim)+':'+os.environ['PATH'],server,'--sc-agent','--root',root,'--axis',axis,'--network-state',tmp/'hub','--endpoint','192.0.2.1:51820')
     def web(path,who,*args):
         jar = tmp/(who+'.cookies')
         return run('curl','--noproxy','*','--silent','--show-error','--fail','--retry','3','--retry-connrefused','--cacert',cert,'-c',jar,'-b',jar,*args,url+path,ns='home')
-    for who,path in [('alice','/signup'),('admin','/login')]:
+    for who,path in [('alice','/signup'),('bob','/signup'),('admin','/login')]:
         web(path,who,'-d',f'user={who}&password={password}')
     def csrf(path,who):
         return re.search('name="csrf" value="([^"]+)',web(path,who))[1]
-    ac = csrf('/devices','alice')
     admin = csrf('/admin','admin')
     db = sqlite3.connect(root/'control.db',isolation_level=None)
     processes = {}
-    def client(node, token=None):
-        args = [*mount,*py,'axis-client','up','--axis',axis,'--server',url,'--ca',cert,'--name',node,'--interval','1','--state',tmp/node]
-        if token:
-            # The fixture writes only disposable single-use lab invitations.
-            credential = tmp/(node+'.token')
-            credential.write_text(token)
-            args = ['sh','-c','exec "$@" < "$0"',credential,*args,'--token']
-        return launch(node,*args)
+    nodes = ('home','mobile','third','bob1','bob2')
+    for i,node in enumerate(nodes[2:],5):
+        run('ip','netns','add',node)
+        run('ip','link','set','lo','up',ns=node)
+        run('ip','link','add',node,'type','veth','peer','name','wan0','netns',node)
+        run('ip','link','set',node,'master','wan')
+        run('ip','link','set',node,'up')
+        run('ip','addr','add',f'192.0.2.{i}/24','dev','wan0',ns=node)
+        run('ip','link','set','wan0','up',ns=node)
     ids = {}
     addresses = {}
-    for node in ('home','mobile'):
-        token = re.search('<code>([^<]+)',web('/tokens','alice','-d','csrf='+ac))[1]
-        processes[node] = client(node,token)
+    for node in nodes:
+        who = 'bob' if node.startswith('bob') else 'alice'
+        page = web('/tokens',who,'-d','csrf='+csrf('/devices',who))
+        token = re.search('<code>([^<]+)',page)[1]
+        command = shlex.split(re.search('readonly size="72" value="([^"]+)',page)[1])
+        assert command == ['axis-client','up',*([] if builtin else ['--server',url]),'--token']
+        credential = tmp/(node+'.token')
+        credential.write_text(token)
+        client_bin = tmp/node/'bin'
+        client_bin.mkdir(parents=True)
+        run('install','-m','755',release/'axis-client',client_bin/'axis-client')
+        processes[node] = launch(node,*mount,'env','PATH='+str(client_bin)+':'+str(axis.parent)+':'+os.environ['PATH'],
+                                 'SSL_CERT_FILE='+str(cert),'HOME='+str(tmp/node),'sh','-c',
+                                 'exec "$@" < "$0"',credential,*command,'--interval','1','--name',node)
         until(lambda: db.execute('SELECT 1 FROM sc_devices JOIN sc_material ON device=id WHERE name=?',(node,)).fetchone())
         ids[node],address = db.execute('SELECT id,address FROM sc_devices WHERE name=?',(node,)).fetchone()
         addresses[node] = address.split('/')[0]
-    def policy(action,port):
-        web('/admin/'+action,'admin','-d',f"csrf={admin}&src={ids['mobile']}&dst={ids['home']}&proto=tcp&port={port}")
+    def policy(action,port,source='mobile'):
+        web('/admin/'+action,'admin','-d',f"csrf={admin}&src={ids[source]}&dst={ids['home']}&proto=tcp&port={port}")
     def confirmed():
-        return db.execute('SELECT desired=applied FROM sc_policy').fetchone()[0] and db.execute('SELECT count(*) FROM sc_configs JOIN sc_material USING(device) WHERE version=applied').fetchone()[0]==2
+        return db.execute('SELECT desired=applied FROM sc_policy').fetchone()[0] and db.execute('SELECT count(*) FROM sc_configs JOIN sc_material USING(device) WHERE version=applied').fetchone()[0]==len(nodes)
+    assert len(set(addresses.values())) == len(nodes)
+    assert 'third' not in web('/devices','bob') and 'bob1' not in web('/devices','alice')
     policy('grant',8443)
     policy('grant',8444)
     policy('grant',8445)
@@ -80,6 +102,34 @@ def exercise(axis,tmp,launch,run):
             return False
     until(lambda: probe(8443))
     assert not probe(9443)
+    # Switch the active mobile device from its NAT uplink to the lab WAN.
+    run('ip','link','add','roam','type','veth','peer','name','wan1','netns','mobile')
+    run('ip','link','set','roam','master','wan')
+    run('ip','link','set','roam','up')
+    run('ip','addr','add','192.0.2.8/24','dev','wan1',ns='mobile')
+    run('ip','link','set','wan1','up',ns='mobile')
+    run('ip','link','set','eth0','down',ns='mobile')
+    until(lambda: probe(8443))
+    run('ip','link','del','roam')
+    run('ip','link','set','eth0','up',ns='mobile')
+    run('ip','route','replace','default','via','10.8.2.1',ns='mobile')
+    until(lambda: probe(8443))
+    for node in ('third','bob1','bob2'):
+        denied = sp.run(['ip','netns','exec',node,'curl','--noproxy','*','-fs','--max-time','1',
+                         f"http://{addresses['home']}:8443/proof"],capture_output=True)
+        assert denied.returncode != 0
+    policy('grant',8443,'third')
+    until(confirmed)
+    def third_ok():
+        try:
+            return run('curl','--noproxy','*','-fs','--max-time','1',
+                       f"http://{addresses['home']}:8443/proof",ns='third') == addresses['third']
+        except sp.CalledProcessError:
+            return False
+    until(third_ok)
+    policy('revoke',8443,'third')
+    until(confirmed)
+    assert not third_ok()
     # The same authorized port must reject a source outside the peer's /32.
     run('ip','addr','add','198.18.0.7/32','dev','lo',ns='mobile')
     try:
@@ -142,5 +192,14 @@ with socket.create_connection((sys.argv[1],8445),3) as conn:
     assert all('axis0' not in run('ip','-br','link',ns=n) for n in ('vps','mobile','home'))
     assert db.execute('SELECT revoked FROM sc_devices WHERE id=?',(ids['mobile'],)).fetchone()[0]
     assert processes['mobile'].wait(5)==0
+    for node in nodes:
+        if node != 'mobile':
+            web('/admin/retire','admin','-d',f"csrf={admin}&device={ids[node]}")
+            assert processes[node].wait(20)==0
+        assert 'axis0' not in run('ip','-br','link',ns=node)
+        routes = run('ip','route',ns=node)
+        assert all(address not in routes for address in addresses.values())
+        (tmp/node/'bin/axis-client').unlink()
+    print('device fingerprint prefixes:',db.execute('SELECT name,substr(fingerprint,1,12) FROM sc_devices ORDER BY id').fetchall())
     db.close()
     print('S/C dual NAT: authorized transfer, port rejection, failed revoke apply, retry and automatic shutdown passed')
