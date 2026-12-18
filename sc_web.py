@@ -16,7 +16,9 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from sc_identity import message
 from sc_network import schema, change
 from control import Registry
-from management import Handler, Server, digest, show
+from management import Handler, Server, digest
+from html import escape
+import sc_views as view
 
 
 def password_hash(password, salt):
@@ -117,11 +119,21 @@ class Accounts(Registry):
         return device
 
 
-CREDENTIALS = ('<label>用户名<input name="user" required></label>'
-               '<label>密码（至少16字符）<input name="password" type="password" required></label>')
-
-
 class Console(Handler):
+    def page(self, status, body, extra=()):
+        session = self.current()
+        if status >= 400:
+            body = f'<section><h1>{body}</h1><a href="/">返回登录</a></section>'
+        data = view.document(body, session)
+        self.send_response(status)
+        for key, value in [*extra, ('Content-Type','text/html; charset=utf-8'),
+                           ('Content-Security-Policy',view.CSP), ('Cache-Control','no-store'),
+                           ('X-Content-Type-Options','nosniff'), ('Referrer-Policy','no-referrer'),
+                           ('Content-Length',str(len(data)))]:
+            self.send_header(key,value)
+        self.end_headers()
+        self.wfile.write(data)
+
     def log_message(self, fmt, *args):
         pass  # Request targets and parser diagnostics may contain credentials.
 
@@ -147,11 +159,8 @@ class Console(Handler):
             return session
 
     def do_GET(self):
-        if self.path in ('/', '/admin/login'):
-            body = '<form method="post" action="/login">' + CREDENTIALS + '<button>登录</button></form>'
-            if self.path == '/':
-                body += '<form method="post" action="/signup">' + CREDENTIALS + '<button>注册</button></form>'
-            return self.page(200, body)
+        if self.path in ('/', '/login', '/signup', '/admin/login'):
+            return self.page(200, view.auth(self.path))
         with self.server.store.transaction() as db:
             s = self.current()
             if not s:
@@ -164,20 +173,21 @@ class Console(Handler):
                 if self.path == '/api/admin/users':
                     return self.json_page(200, users)
                 status = [dict(r) for r in db.execute('SELECT d.id,d.owner,d.name,d.address,d.revoked,c.version AS desired,m.applied FROM sc_devices d LEFT JOIN sc_configs c ON c.device=d.id LEFT JOIN sc_material m ON m.device=d.id WHERE legacy_role IS NULL')]
-                body = show(users) + show(status) + show(dict(db.execute('SELECT desired,applied FROM sc_policy').fetchone()))
-                body += show([dict(r) for r in db.execute('SELECT * FROM sc_grants')])
-                inputs = ('<label>源设备 ID<input name="src" required></label><label>目标设备 ID<input name="dst" required></label>'
-                          '<select name="proto"><option>tcp</option><option>udp</option></select><label>目标端口<input name="port" required></label>')
-                return self.page(200, body+self.form(s,'admin/grant',inputs,'授权')+self.form(s,'admin/revoke',inputs,'撤销')+self.form(s,'admin/retire','<label>设备 ID<input name="device" required></label>','撤销设备'))
+                body = view.admin(db, users, status, lambda *args: self.form(s,*args))
+                return self.page(200, '<output role="status">'+s.pop('feedback','')+'</output>'+body)
             if self.path == '/devices':
-                body = show(self.server.store.devices(db, owner)) + self.form(s, 'tokens', '', '领取入网 token')
+                devices = self.server.store.devices(db, owner)
+                body = '<h1>我的设备</h1><output role="status">'+s.pop('feedback','')+'</output>'
+                body += view.section('设备列表',view.device_list(devices))
+                body += view.section('添加设备','<p>一次性入网 token 有效期为 5 分钟。</p>'+self.form(s, 'tokens', '', '领取入网 token'))
+                pending = []
                 for row in db.execute('SELECT id FROM sc_tokens WHERE owner=? AND expires>? AND consumed IS NULL AND withdrawn IS NULL', (owner, int(time.time()))):
-                    body += self.form(s, 'withdraw', f'<input type="hidden" name="id" value="{row[0]}">', f'撤回 token {row[0]}')
-                return self.page(200, body)
+                    pending.append((f'#{row[0]}', view.confirmation('撤回 token',self.form(s, 'withdraw', f'<input type="hidden" name="id" value="{row[0]}">', '确认撤回'))))
+                return self.page(200, body+view.section('待使用的 token',view.table(['编号','操作'],pending,'暂无待使用的 token')))
             match = re.fullmatch(r'/devices/([0-9]{1,18})', self.path)
             if match:
                 try:
-                    return self.page(200, show(self.server.store.device(db, owner, int(match[1]))))
+                    return self.page(200, view.device_detail(self.server.store.device(db, owner, int(match[1]))))
                 except PermissionError:
                     return self.page(404, '设备不存在')
             self.page(404, '页面不存在')
@@ -215,7 +225,8 @@ class Console(Handler):
                     account = db.execute('SELECT * FROM sc_accounts WHERE owner=?', (owner,)).fetchone()
                 if not account or not hmac.compare_digest(account['verifier'], password_hash(password, account['salt'])):
                     raise PermissionError
-                _, headers = self.session(owner, True)
+                session, headers = self.session(owner, True)
+                session['admin'] = account['role'] == 'admin'
                 return self.page(303, '', headers + [('Location', '/admin' if account['role']=='admin' else '/devices')])
             s = self.current()
             if not s or not hmac.compare_digest(fields.get('csrf','').encode(), s['csrf'].encode()):
@@ -246,9 +257,12 @@ class Console(Handler):
                 else:
                     return self.page(404, '页面不存在')
             if self.path == '/tokens':
-                return self.page(201, f'<p>一次性 token：<code>{token}</code></p>'
-                                     f'<label>复制启动命令，运行后输入 token：'
-                                     f'<input readonly size="72" value="{self.server.join_command}"></label>')
+                return self.page(201, '<h1>添加设备</h1>'+view.section('一次性入网 token',
+                    f'<p>请在 5 分钟内使用，离开本页后无法再次查看。</p><div id="token"><code>{token}</code></div>'
+                    '<button data-copy="token">复制 token</button>')+view.section('连接设备',
+                    f'<label>在设备上运行以下命令，然后按提示输入 token<input id="command" readonly size="72" value="{escape(self.server.join_command)}"></label>'
+                    '<button data-copy="command">复制启动命令</button>')+'<output role="status"></output><a href="/devices">返回设备列表</a>')
+            s['feedback'] = {'/withdraw':'token 已撤回','/admin/grant':'已提交授权','/admin/revoke':'已撤销授权','/admin/retire':'已提交设备撤销'}[self.path]
             self.page(303, '', [('Location','/admin' if self.path.startswith('/admin/') else '/devices')])
         except PermissionError:
             self.page(403, '权限不足或凭据失效')

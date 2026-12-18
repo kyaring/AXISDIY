@@ -1,5 +1,7 @@
 # AXIS 组网管理计划书
 
+当前代码基线、路径与未验收事项见[仓库状态](REPOSITORY-STATUS.md)。S/C UI 尚未完成浏览器验收、尚未部署。
+
 目标是让管理员在网页上完成设备入网、观察链路并撤销设备，让家庭 LAN 和外出的安卓手机都能访问获准的私网服务。以已验证的 AXIS v13 用户态引擎（5ca205d、E047）为首个适配版本。当前 S/C 交付见[产品规格](SC-PRODUCT.md)、[独立 S/C 安装与发行](SC-RELEASE.md)及[实施索引](sc-tasks/README.md)。
 
 ## 基线与范围
@@ -41,7 +43,7 @@
 | M3 | OpenWrt 验证报告、可安装的 LuCI 插件 | 普通 LAN 设备能访问私网且停用后网络正常 |
 | M4 | Android 技术样机、测试 APK 和真机报告 | 蜂窝访问、网络切换、撤销均通过 |
 
-每阶段提交可复现的版本、环境、操作、原始计数与失败项。实现前核对上游协议、命令输出接口和再分发许可。此项目登记在本机 Orca；外部托管地址待指定。
+每阶段提交可复现的版本、环境、操作、原始计数与失败项。实现前核对上游协议、命令输出接口和再分发许可。此项目以本仓库及其 origin/main 为唯一代码基线。
 
 资料：[AXIS v13 发布](https://github.com/Zichao-xu/AXIS/releases/tag/v13) · [上游仓库](https://github.com/Zichao-xu/AXIS)。现网实测与回退记录见 wjy 本地 /var/lib/deva/workspace/docs/AXIS-三节点组网与路由器接入.md。
 

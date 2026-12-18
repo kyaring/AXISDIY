@@ -22,7 +22,7 @@ for role in ('server', 'client'):
         root = Path(work)
         modules = ['sc_identity', 'sc_network', 'solo_enroll', 'control', 'node_adapter', 'sc_origin']
         if role == 'server':
-            modules.extend(['sc_web', 'management'])
+            modules.extend(['sc_web', 'sc_views', 'management'])
             (root/'__main__.py').write_text('from management import main\nmain()\n')
         else:
             shutil.copy(src/'axis-client', root/'__main__.py')
