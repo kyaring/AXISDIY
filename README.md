@@ -74,3 +74,15 @@ unshare -Urnm python3 -B test_management_lab.py "$axis"
 | n4 撤销后，与其余节点双向 | 0/6 |
 
 每方向 ping 三包，按方向统计可达性。管理页显示五个版本的期望与确认状态一致；逐版核对管理员身份摘要、入网或撤销请求及每个受影响节点的 apply 确认，合计 19 条审计记录。适配器独立用例验证确认超时后恢复连通，三项控制器单测覆盖冲突、生命周期、模拟离线及失败回退。验收限单机隔离网络与 HTTPS 表单协议，生产 SSH 接管、跨主机传输和浏览器交互未验收。
+
+### Chromium 页面验收（基线 431325f）
+
+在 Debian 13 使用 Chromium 156.0.8078.149（headless）和临时 Playwright Core 1.55.0 驱动真实页面。官方 v13 发布包 `axis-linux-amd64.zip` 已按同一发布的 SHA256SUMS 校验，SHA-256 为 `e04cf819b106f979b7c87e57d27c88c686da4663dca2ccff9a6741911a5ece00`。
+
+复现时可复制 `test_management_lab.py` 作为临时驱动，沿用 `four_nodes`、临时 inventory、HTTPS 服务和探测函数。在同一个 `unshare -Urnm` 环境内启动 Chromium，访问 `https://127.0.0.1:8443/`。为 admin、reader 各生成一次性密码，分别使用独立临时浏览器资料，通过 HTTP Basic challenge 登录。本次使用临时证书公钥的 SHA-256 SPKI 指纹配置 Chromium 证书例外。
+
+1. 以 admin 依次填写夹具中 n1 至 n3 的 name、address、endpoint、fingerprint，在 peers 中逐行填写此前加入的节点名。逐次点击“预览”，核对页面显示的全部表单值，再点击“批准入网”。对 n1 至 n3 的全部有向节点对执行夹具的 `probe(i, j)`，实测 6/6 可达。
+2. 同样预览 n4，核对三个对端后批准。四节点实测 12/12 可达。
+3. 在撤销表单输入 n4 并点击“撤销”。原三节点实测 6/6 可达，n4 与其余节点双向实测 0/6 可达。每方向发送三次 ICMP，按 ping 退出状态判定。
+4. 每次批准或撤销后读取页面中的状态和审计。版本 1 至 5 的节点集合符合预期，desired 与 confirmed 相等，节点状态均为 confirmed。逐版核对操作、目标、管理员身份摘要及 apply 确认顺序，合计 19 条。
+5. 以 reader 打开首页，可读取撤销后的状态和审计。页面没有表单、输入框、文本域或按钮。本次只读检查覆盖可见权限，未尝试伪造写请求。跨主机和生产环境未测。
