@@ -182,3 +182,79 @@ class Control:
 
     def retry(self,name:str,actor:str):
         return self._change(name,None,actor,'retry')
+
+
+class Registry:
+    """S identity store. Owner arguments come from trusted server authentication."""
+
+    def __init__(self, root):
+        self.path = Path(root) / 'control.db'
+        with self.transaction() as db:
+            db.execute('CREATE TABLE IF NOT EXISTS sc_users(id TEXT PRIMARY KEY NOT NULL)')
+            db.execute('''CREATE TABLE IF NOT EXISTS sc_networks(
+                owner TEXT PRIMARY KEY REFERENCES sc_users(id), pool TEXT NOT NULL)''')
+            db.execute('''CREATE TABLE IF NOT EXISTS sc_devices(
+                id INTEGER PRIMARY KEY, owner TEXT NOT NULL REFERENCES sc_networks(owner),
+                name TEXT NOT NULL, fingerprint TEXT NOT NULL UNIQUE, address TEXT NOT NULL UNIQUE,
+                revoked INTEGER NOT NULL DEFAULT 0, legacy_role TEXT UNIQUE)''')
+
+    @contextmanager
+    def transaction(self):
+        with closing(sqlite3.connect(self.path, timeout=15)) as db, db:
+            db.row_factory = sqlite3.Row
+            db.execute('PRAGMA foreign_keys=ON')
+            db.execute('BEGIN IMMEDIATE')
+            yield db
+
+    def create_user(self, owner, pool='10.78.0.0/16'):
+        network = ipaddress.IPv4Network(pool)
+        if not isinstance(owner, str) or not 1 <= len(owner) <= 128:
+            raise ValueError('invalid owner')
+        if network.overlaps(ipaddress.IPv4Network('10.77.0.0/24')):
+            raise ValueError('reserved solo network')
+        with self.transaction() as db:
+            db.execute('INSERT INTO sc_users VALUES(?)', (owner,))
+            db.execute('INSERT INTO sc_networks VALUES(?,?)', (owner, str(network)))
+
+    @staticmethod
+    def register(db, owner, name, fingerprint):
+        """Caller holds transaction() and has verified the public card and enrollment."""
+        if not isinstance(name, str) or not 1 <= len(name) <= 128:
+            raise ValueError('invalid device name')
+        if not re.fullmatch('[0-9a-f]{64}', fingerprint):
+            raise ValueError('invalid fingerprint')
+        existing = db.execute('SELECT * FROM sc_devices WHERE fingerprint=?', (fingerprint,)).fetchone()
+        if existing:
+            if existing['owner'] != owner or existing['revoked']:
+                raise PermissionError('device unavailable')
+            return dict(existing)
+        network = db.execute('SELECT pool FROM sc_networks WHERE owner=?', (owner,)).fetchone()
+        if network is None:
+            raise PermissionError('unknown owner')
+        used = {r[0] for r in db.execute('SELECT address FROM sc_devices')}
+        for ip in ipaddress.IPv4Network(network[0]).hosts():
+            address = str(ip) + '/32'
+            if address not in used:
+                cursor = db.execute('''INSERT INTO sc_devices(owner,name,fingerprint,address)
+                                    VALUES(?,?,?,?)''', (owner, name, fingerprint, address))
+                return Registry.device(db, owner, cursor.lastrowid)
+        raise ValueError('address pool exhausted')
+
+    @staticmethod
+    def device(db, owner, device_id):
+        row = db.execute('SELECT * FROM sc_devices WHERE owner=? AND id=?',
+                         (owner, device_id)).fetchone()
+        if row is None:
+            raise PermissionError('device unavailable')
+        return dict(row)
+
+    @staticmethod
+    def revoke_device(db, owner, device_id):
+        if not db.execute('UPDATE sc_devices SET revoked=1 WHERE owner=? AND id=?',
+                          (owner, device_id)).rowcount:
+            raise PermissionError('device unavailable')
+
+    @staticmethod
+    def devices(db, owner):
+        return [dict(row) for row in db.execute(
+            'SELECT * FROM sc_devices WHERE owner=? ORDER BY id', (owner,))]

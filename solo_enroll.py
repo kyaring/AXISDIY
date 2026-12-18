@@ -1,7 +1,6 @@
 """Linux solo enrollment. Run inside an isolated lab namespace."""
 import argparse
 import base64
-import contextlib
 import fcntl
 import hashlib
 import hmac
@@ -10,7 +9,6 @@ import json
 import os
 from pathlib import Path
 import secrets
-import sqlite3
 import ssl
 import subprocess
 import sys
@@ -19,6 +17,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
+from control import Registry
 from node_adapter import isolated
 
 
@@ -48,12 +47,27 @@ def identity():
     return Path(str(profile) + '.pub')
 
 
-@contextlib.contextmanager
 def transaction():
-    with contextlib.closing(sqlite3.connect(root/'control.db', timeout=15)) as db, db:
-        db.row_factory = sqlite3.Row
-        db.execute('BEGIN IMMEDIATE')
-        yield db
+    return registry.transaction()
+
+
+def bind_owner(role, owner, expected):
+    with transaction() as db, tempfile.NamedTemporaryFile(dir=root) as card:
+        row = db.execute('SELECT card FROM nodes WHERE role=?', (role,)).fetchone()
+        if row is None:
+            raise ValueError('unknown legacy role')
+        card.write(row[0])
+        card.flush()
+        fingerprint = axis('fingerprint', card.name).decode().strip()
+        if not hmac.compare_digest(fingerprint, expected):
+            raise ValueError('fingerprint mismatch')
+        db.execute('''INSERT INTO sc_devices(owner,name,fingerprint,address,legacy_role)
+                      VALUES(?,?,?,?,?) ON CONFLICT(legacy_role) DO NOTHING''',
+                   (owner, role, fingerprint, ADDR[role], role))
+        if not db.execute('''SELECT 1 FROM sc_devices WHERE legacy_role=?
+                             AND owner=? AND fingerprint=? AND revoked=0''',
+                          (role, owner, fingerprint)).fetchone():
+            raise PermissionError('binding unavailable')
 
 
 def init():
@@ -116,7 +130,11 @@ def desired(auth=None):
                 raise ValueError()
             role = row[0]
         peers = []
-        rows = db.execute('SELECT * FROM nodes WHERE pair IS NOT NULL ORDER BY role').fetchall()
+        rows = db.execute('''SELECT n.* FROM nodes n JOIN sc_devices d ON d.legacy_role=n.role
+                            WHERE n.pair IS NOT NULL AND d.revoked=0 AND EXISTS (
+                                SELECT 1 FROM sc_devices p JOIN nodes other ON other.role=p.legacy_role
+                                WHERE p.owner=d.owner AND p.legacy_role!=d.legacy_role
+                                AND p.revoked=0 AND other.pair IS NOT NULL) ORDER BY n.role''').fetchall()
         for row in rows:
             if role == 'vps':
                 peers.append(peer(row['card'], row['pair'], ADDR[row['role']]))
@@ -192,7 +210,7 @@ def apply(state):
 
 
 def main():
-    global opt, root, profile
+    global opt, root, profile, registry
     parser = argparse.ArgumentParser()
     parser.add_argument('--root', required=True, type=Path)
     parser.add_argument('--axis', required=True)
@@ -208,6 +226,11 @@ def main():
     approve_parser = sub.add_parser('approve')
     approve_parser.add_argument('role', choices=list(OTHER))
     approve_parser.add_argument('fingerprint')
+    sub.add_parser('create-user').add_argument('owner')
+    binding = sub.add_parser('bind-owner')
+    binding.add_argument('role', choices=list(OTHER))
+    binding.add_argument('owner')
+    binding.add_argument('fingerprint')
     server = sub.add_parser('serve')
     for name in ('host','cert','key'):
         server.add_argument(name)
@@ -224,7 +247,13 @@ def main():
     lock = (root/'state.lock').open('a')
     if opt.cmd not in ('serve', 'run'):
         fcntl.flock(lock, fcntl.LOCK_EX)
-    if opt.cmd == 'init':
+    if opt.cmd in ('init','create-user','bind-owner','serve','approve','invite','vps-apply'):
+        registry = Registry(root)
+    if opt.cmd == 'create-user':
+        registry.create_user(opt.owner)
+    elif opt.cmd == 'bind-owner':
+        bind_owner(opt.role, opt.owner, opt.fingerprint)
+    elif opt.cmd == 'init':
         init()
     elif opt.cmd == 'invite':
         issue(opt.role, opt.ttl)
@@ -250,6 +279,9 @@ def main():
             httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
             httpd.serve_forever()
     elif opt.cmd == 'run':
+        if (root/'control.db').exists():
+            registry = Registry(root)
+            apply(desired())
         engine = str(Path(opt.axis).with_name('axis-tun'))
         os.execl(engine, engine, '-f', root/'axis0.conf')
 

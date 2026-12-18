@@ -52,7 +52,7 @@ solo() { python3 -B solo_enroll.py --root "$state" --axis "$axis" --ca "$ca" --u
 
 1. 管理员在 VPS 执行 `solo init`，前台启动 `solo serve 192.0.2.1 "$ca" "$tls_key"`。第二个本地终端执行 `solo invite home 300`，以私密渠道将单次邀请交付家庭节点。移动端使用角色 mobile。邀请输出可直接送至私密交付程序，避免 shell 跟踪、终端录屏和日志收集。
 2. 客户端执行 `solo identity`，将完整 64 位十六进制指纹经独立可信渠道交管理员。使用 Bash 的 `IFS= read -rs token` 静默输入邀请，再执行 `printf '%s\n' "$token" | solo register` 和 `unset token`。客户端发起 TLS 请求，验证证书及主机名。身份私钥和随机拉取凭据留在节点私有目录。
-3. 管理员在 VPS 本地执行 `solo approve home "$fingerprint"`，mobile 同理。CLI 用 AXIS 对收到的公卡重新计算完整指纹，匹配后才调用官方 pair。两个角色分别固定为 10.77.0.2 和 10.77.0.3，VPS 使用 10.77.0.1。
+3. 管理员在 VPS 本地执行 `solo create-user lab-owner` 创建所有者；核验两台设备后分别执行 `solo bind-owner home lab-owner "$fingerprint"` 及对应的 mobile 命令。升级已有部署前停止运行中的 VPS 引擎，沿用原状态目录、角色、公卡和租约，完成绑定后重新启动。管理员执行 `solo approve home "$fingerprint"`，mobile 同理。CLI 用 AXIS 对收到的公卡重新计算完整指纹，匹配后才调用官方 pair。两个角色分别固定为 10.77.0.2 和 10.77.0.3，VPS 使用 10.77.0.1。
 4. VPS 执行 `solo vps-apply`，两客户端各执行 `solo pull`。命令用官方 peer add 构建本地配置并原子替换；状态目录的 version 是已批准节点数。各节点前台执行 `solo run` 启动 axis-tun。更新运行中配置时先结束本地引擎，再启动新配置。CLI 为按需拉取，开机进程托管和定时拉取由操作者安排。
 5. 家庭节点按实验脚本启动 8443 HTTPS，移动节点用家庭服务自己的信任证书校验 home.test，访问 /proof。服务端私钥、SQLite（含配对材料）、节点状态和 AXIS 配置均需私密保存。邀请与客户端认证凭据在 SQLite 中仅存 SHA-256 摘要。SQLite 写事务对过期检查、注册插入及邀请删除统一提交。
 

@@ -123,6 +123,7 @@ def lab(axis, tmp, stack, enroll=False):
                  '--no-fail','https://192.0.2.1:8444')
             return proc
         cmd('vps','init')
+        cmd('vps','create-user','lab-owner')
         server = control()
         expired = cmd('vps','invite','home','1')
         fps = {n:cmd(n,'identity') for n in clients}
@@ -142,6 +143,8 @@ def lab(axis, tmp, stack, enroll=False):
             rejected('vps','approve',n,'0'*64)
             rejected(n,'pull')
             cmd('vps','approve',n,fps[n])
+            rejected(n,'pull')
+            cmd('vps','bind-owner',n,'lab-owner',fps[n])
         server.terminate()
         server.wait(5)
         control()
