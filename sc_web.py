@@ -84,6 +84,10 @@ class Accounts(Registry):
                     db.execute('DELETE FROM sc_grants WHERE src=? OR dst=?', (device['id'], device['id']))
                     db.execute('UPDATE sc_policy SET desired=desired+1')
                 desired, applied = db.execute('SELECT desired,applied FROM sc_policy').fetchone()
+                if db.execute('SELECT mode FROM sc_mode WHERE id=1').fetchone()[0] == 'direct':
+                    statuses = [dict(r) for r in db.execute('SELECT * FROM sc_direct_status')]
+                    safe = bool(statuses) and desired == applied and all(r['status'] in ('confirmed','lease_expired') for r in statuses)
+                    return {'accepted': True, 'data_plane_confirmed': safe, 'endpoints': statuses}
                 return {'accepted': True, 'data_plane_confirmed': bool(device['revoked'] and desired == applied)}
             cfg = db.execute('SELECT version,config FROM sc_configs WHERE device=?',(device['id'],)).fetchone()
             if device['revoked'] and operation == 'material':
@@ -101,7 +105,8 @@ class Accounts(Registry):
                     return {'confirmed':False}
                 db.execute('UPDATE sc_material SET applied=? WHERE device=?',(cfg[0],device['id']))
                 return {'confirmed':True}
-            return dict(device=dict(device),network_protocol=1,version=cfg[0] if cfg else 0,
+            mode = db.execute('SELECT mode FROM sc_mode WHERE id=1').fetchone()[0]
+            return dict(device=dict(device),network_protocol=2 if mode == 'direct' else 1,version=cfg[0] if cfg else 0,
                         config=json.loads(cfg[1]) if cfg else {})
 
     def signup(self, owner, password, role='user'):
@@ -294,7 +299,7 @@ def serve(args):
     with Server((args.bind,args.port), Console) as server:
         from sc_origin import SERVER, origin
         address = args.public_origin or SERVER or origin(f'https://{args.bind}:{server.server_port}')
-        server.join_command = 'axis-client up' + ('' if SERVER == address else ' --server '+address) + ' --token'
+        server.join_command = 'axis-client up' + (' --mode direct' if args.mode == 'direct' else '') + ('' if SERVER == address else ' --server '+address) + ' --token'
         server.sessions = {}
         server.store = store
         server.context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)

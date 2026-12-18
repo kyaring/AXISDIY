@@ -100,7 +100,10 @@ def lab(axis, tmp, stack, enroll=False, sc=False):
     before = baseline()
     print('before', before, flush=True)
     if sc:
-        from test_sc_network import exercise
+        if os.environ.get('SC_TEST_DIRECT') == '1':
+            from test_direct_network import exercise
+        else:
+            from test_sc_network import exercise
         exercise(axis,tmp,launch,run)
         assert baseline() == before
         return

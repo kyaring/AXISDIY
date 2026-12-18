@@ -1,0 +1,69 @@
+"""Apply the direct-only Mesh patch to the exact AXIS v13 source archive.
+
+This produces a separate direct-only engine; never apply to the legacy binary.
+Run: python3 axis_direct_patch.py /persistent/path/to/AXIS-checkout
+"""
+import hashlib
+from pathlib import Path
+import sys
+
+REVISION = "5ca205db17a9e54ab84880f65a8f98a51dd68493"
+
+
+def patch(root):
+    root = Path(root)
+    changes = {
+        "main.c": [('    if (argc < 2 || !strcmp(argv[1], "--help")) {', '    if (argc == 2 && !strcmp(argv[1], "--direct-only-version")) {\n        puts("axis-sc-direct-v1 5ca205db17a9e54ab84880f65a8f98a51dd68493");\n        return 0;\n    }\n    if (argc < 2 || !strcmp(argv[1], "--help")) {')],
+        "node.c": [
+            ('streams->active && streams->peer >= 0 ? "relay" : "waiting"', '"direct unavailable"'),
+            ("""        else if (streams->peer >= 0) {
+            memcpy(b, members[i].key, 32);
+            queue(streams, 'F', b, n + 32);
+        }""", ""),
+            ('available via relay', 'awaiting authenticated direct path'),
+            ("""    } else if (*b == 'F' && l->known && n > 33 && n <= 2081)
+        send(l->fd, b + 33, n - 33, 0);
+    else if""", """    } else if"""),
+        ],
+        "hub.c": [
+            ("""    } else if ((*b == 'F' && n > 33 && n <= 2081) || (*b == 'X' && n > 106 && n <= 3805)) {
+        Stream *dst = online(lookup(b + 1));
+        if (dst && dst != s) {
+            memcpy(b + 1, members[s->peer].key, 32);
+            queue(dst, b[0], b + 1, n - 1);
+        }
+    } else""", """    } else"""),
+        ],
+        "transport.c": [
+            ("// Defer peer setup until the initiator returns its confirmation.", "// Load signed peers before HELLO: this core requires per-peer admission."),
+            ("type == AXIS_MSG_CONF && !s->dev.npeers", "type == AXIS_MSG_HELLO && !s->dev.npeers"),
+            ("""void queue(Stream *s, uint8_t kind, const void *data, size_t n) {
+""", """void queue(Stream *s, uint8_t kind, const void *data, size_t n) {
+    /* Defense in depth: this binary never queues forwarded peer data. */
+    if (kind == 'F' || kind == 'X') {
+        s->fail = 1;
+        return;
+    }
+"""),
+            ("    relay = only;", '    CHECK(!only, "direct-only build rejects relay-only");\n    relay = 0;'),
+        ],
+    }
+    pending = []
+    for filename, replacements in changes.items():
+        path = root / "mesh/native" / filename
+        original = path.read_bytes()
+        if hashlib.sha256(original).hexdigest() != HASHES[filename]:
+            raise ValueError("wrong or already patched upstream source: " + filename)
+        content = original.decode()
+        for old, new in replacements:
+            if old not in content:
+                raise ValueError("missing patch context: " + filename)
+            content = content.replace(old, new)
+        pending.append((path, content))
+    for path, content in pending:
+        path.write_text(content)
+
+
+HASHES = {"main.c": '7697ba32bec9e3b245cb850147b445d21b3bcefe9b1f88262936c268f97b56ec', 'node.c': 'e85cb463bc89b21d8e4db360ec68ba614c72d56ebea026aeb918b38d48d7e267', 'hub.c': '273ecf107cf550aa3dbc09fc5d1ad178385847fc3ff2ffe2c29f04fd1da64894', 'transport.c': 'a58f8c5d72118eed6476c7aab7f1b52f6eba85543711255de853f1d654797048'}
+if __name__ == "__main__":
+    patch(sys.argv[1])

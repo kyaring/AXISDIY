@@ -181,16 +181,27 @@ def main():
     parser.add_argument('--port', default=8443, type=int)
     parser.add_argument('--sc', action='store_true', help='serve the S/C registration and device console')
     parser.add_argument('--sc-agent',action='store_true')
+    parser.add_argument('--mode',choices=['legacy','direct'],default='legacy')
     parser.add_argument('--axis',type=Path)
     parser.add_argument('--network-state',type=Path)
     parser.add_argument('--endpoint')
     from sc_origin import origin
     parser.add_argument('--public-origin',type=origin)
     args = parser.parse_args()
+    if args.sc or args.sc_agent:
+        from sc_web import Accounts
+        with Accounts(args.root).transaction() as db:
+            current = db.execute('SELECT mode FROM sc_mode WHERE id=1').fetchone()[0]
+            if current != args.mode and db.execute('SELECT 1 FROM sc_material LIMIT 1').fetchone():
+                parser.error('mode changes require a separate deployment state')
+            db.execute('UPDATE sc_mode SET mode=? WHERE id=1',(args.mode,))
     if args.sc_agent:
         if not (args.axis and args.endpoint and args.network_state):
             parser.error('--sc-agent requires --axis, --endpoint and --network-state')
-        from sc_network import worker
+        if args.mode == 'direct':
+            from sc_direct import worker
+        else:
+            from sc_network import worker
         os.umask(0o077)
         return worker(args.root,args.network_state,args.axis,args.endpoint)
     if not (args.cert and args.key):

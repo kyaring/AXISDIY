@@ -100,9 +100,16 @@ def up(opt, command_lock):
                     prove('enroll',name=opt.name,token=opt.token)
                     result = prove('sync',device=None)
                 opt.token = None
-                if opt.axis and engine is None and result.get('network_protocol') == 1:
-                    from sc_network import Engine
-                    engine = Engine(root/'network', opt.axis)
+                protocol = result.get('network_protocol')
+                if protocol != (2 if opt.mode == 'direct' else 1):
+                    raise ValueError('client/server network mode mismatch')
+                if opt.axis and engine is None:
+                    if opt.mode == 'direct':
+                        from sc_direct import Client
+                        engine = Client(root/'network', opt.axis, result['device']['address'],result['device']['fingerprint'])
+                    else:
+                        from sc_network import Engine
+                        engine = Engine(root/'network', opt.axis)
                 if engine and not material_registered and not result['device']['revoked']:
                     result = prove('material', device=result['device']['id'], card=engine.card)
                     material_registered = True
@@ -116,7 +123,7 @@ def up(opt, command_lock):
                     save(binding,json.dumps(current).encode())
                     previous = current
                 if engine:
-                    if opt.once and result['config'].get('peers'):
+                    if opt.once and (result['config'].get('peers') or opt.mode == 'direct'):
                         raise ValueError('active AXIS links require continuous synchronization')
                     engine.apply(result['config'])
                     if version:
@@ -205,13 +212,17 @@ if __name__ == '__main__':
     parser.add_argument('--server')
     parser.add_argument('--server-file',type=Path,default=Path('/etc/axis-client/server'))
     parser.add_argument('--state',type=Path,default=Path.home()/'.local/state/axis-client')
-    parser.add_argument('--axis',default=shutil.which('axis'))
+    parser.add_argument('--axis')
+    parser.add_argument('--mode',choices=['legacy','direct'],default='legacy')
     parser.add_argument('--ca')
     parser.add_argument('--name',default=socket.gethostname())
     parser.add_argument('--token',nargs='?',const='-')
     parser.add_argument('--once',action='store_true')
     parser.add_argument('--interval',type=int,default=10)
     args = parser.parse_args()
+    args.axis = args.axis or shutil.which('axis-mesh' if args.mode == 'direct' else 'axis')
+    if args.command == 'up' and args.mode == 'direct' and not args.axis:
+        parser.error('direct mode requires the pinned axis-mesh binary')
     if args.interval < 1:
         parser.error('interval must be positive')
     if args.token == '-':

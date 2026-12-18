@@ -82,6 +82,7 @@ def device_detail(d):
 
 
 def admin(db, users, devices, form):
+    direct = db.execute('SELECT mode FROM sc_mode WHERE id=1').fetchone()[0] == 'direct'
     body = '<h1>管理中心</h1>'
     body += section('账户', table(['用户名','角色'],[(escape(u['owner']), '管理员' if u['role']=='admin' else '用户') for u in users],'暂无账户'))
     retired = {r[0] for r in db.execute('SELECT device FROM sc_retired')}
@@ -94,7 +95,7 @@ def admin(db, users, devices, form):
         active = not d['revoked'] and d['id'] not in retired
         if active:
             options.append(f'<option value="{d["id"]}">{name}</option>')
-        rows.append((name,escape(d['address']), '已登记' if active else '已撤销',d['desired'] or '—',d['applied'] if d['applied'] is not None else '—'))
+        rows.append((name,escape(d['address']), '已登记' if active else ('撤销待确认' if direct and not d['revoked'] else '已撤销'),d['desired'] or '—',d['applied'] if d['applied'] is not None else '—'))
     body += section('设备',table(['账户 / 设备','地址','状态','目标版本','已应用'],rows,'暂无已登记设备'))
     desired, applied = db.execute('SELECT desired,applied FROM sc_policy').fetchone()
     applied = applied if applied is not None else '等待同步'
@@ -103,8 +104,14 @@ def admin(db, users, devices, form):
         fields = ''.join(f'<input type="hidden" name="{k}" value="{escape(str(v))}">' for k,v in [('src',src),('dst',dst),('proto',proto),('port',port)])
         grants.append((names.get(src,src), names.get(dst,dst),escape(proto),port,confirmation('撤销授权',form('admin/revoke',fields,'确认撤销授权'))))
     body += section('网络策略',f'<p>目标版本 {desired}　·　已应用 {applied}</p>'+table(['源设备','目标设备','协议','端口','操作'],grants,'暂无设备间授权规则'))
+    if direct:
+        labels = {'pending':'等待端侧确认','confirmed':'端侧已确认','lease_expired':'旧授权租约已到期'}
+        receipts = [(names.get(r[0],r[0]),r[1],labels[r[2]]) for r in db.execute('SELECT device,required,status FROM sc_direct_status ORDER BY device')]
+        body += section('直连端侧状态','<p>旧租约到期表示旧授权已阻断，不代表新授权已应用。</p>'+table(['设备','要求版本','确认状态'],receipts,'等待签名配置'))
     def select(key,label):
         return f'<label>{label}<select required name="{key}"><option value="">选择设备</option>{"".join(options)}</select></label>'
     inputs = select('src','源设备')+select('dst','目标设备')+'<label>协议<select name="proto"><option>tcp</option><option>udp</option></select></label><label>目标端口<input required type="number" min="1" max="65535" name="port"></label>'
+    if direct:
+        inputs = inputs.replace('<option>tcp</option>','')
     body += section('添加授权','<p>选择同一账户的两台设备。</p>'+form('admin/grant',inputs,'添加授权'))
     return body + section('设备撤销',confirmation('撤销设备及其关联授权',form('admin/retire',select('device','设备'),'确认撤销设备')))

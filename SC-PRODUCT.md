@@ -9,3 +9,5 @@ C 是独立 Linux 客户端。自部署使用 `axis-client up --server URL --tok
 设备主动出站连接 VPS。两端代理按配置版本自动应用并确认；页面分别显示期望版本、已应用版本及转发结果。撤销以 VPS 确认阻断为生效依据，离线设备清理单独跟踪。日常入网、授权和撤销无需 SSH 或人工重启。网络代理仅在应用 TUN、路由和转发规则时使用所需网络权限；Web 服务使用独立低权限账户。
 
 见[实施卡与复现入口](sc-tasks/README.md)。
+
+新增显式 `--mode direct`（卡8）：S 只做签名配置和 Mesh 会合协调；C-C UDP 打洞，端侧认证来源与端口 ACL、60秒签名租约、10秒续期。直连不可用不回退中继。默认 legacy 数据面仍保留。构建和独立部署见 [direct 模式](AXIS-DIRECT-UPSTREAM.md)，能力边界与测试见[卡8](sc-tasks/8.md)。
