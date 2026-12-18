@@ -79,6 +79,12 @@ class Accounts(Registry):
                                 (fingerprint,)).fetchone()
             if not device or fields['device'] not in (None, device['id']):
                 raise PermissionError
+            if operation == 'logout':
+                if db.execute('INSERT OR IGNORE INTO sc_retired VALUES(?)', (device['id'],)).rowcount:
+                    db.execute('DELETE FROM sc_grants WHERE src=? OR dst=?', (device['id'], device['id']))
+                    db.execute('UPDATE sc_policy SET desired=desired+1')
+                desired, applied = db.execute('SELECT desired,applied FROM sc_policy').fetchone()
+                return {'accepted': True, 'data_plane_confirmed': bool(device['revoked'] and desired == applied)}
             cfg = db.execute('SELECT version,config FROM sc_configs WHERE device=?',(device['id'],)).fetchone()
             if device['revoked'] and operation == 'material':
                 raise PermissionError
@@ -124,6 +130,8 @@ class Console(Handler):
         session = self.current()
         if status >= 400:
             body = f'<section><h1>{body}</h1><a href="/">返回登录</a></section>'
+        if session:
+            body += self.form(session, 'logout', '', '退出本会话')
         data = view.document(body, session)
         self.send_response(status)
         for key, value in [*extra, ('Content-Type','text/html; charset=utf-8'),
@@ -199,7 +207,7 @@ class Console(Handler):
                 raise ValueError
             body = self.rfile.read(size).decode()
             store = self.server.store
-            if self.path in ('/api/challenge','/api/enroll','/api/sync','/api/material','/api/ack'):
+            if self.path in ('/api/challenge','/api/enroll','/api/sync','/api/material','/api/ack','/api/logout'):
                 fields = json.loads(body)
                 if self.headers.get_content_type() != 'application/json' or not isinstance(fields,dict):
                     raise ValueError
@@ -231,6 +239,12 @@ class Console(Handler):
             s = self.current()
             if not s or not hmac.compare_digest(fields.get('csrf','').encode(), s['csrf'].encode()):
                 raise PermissionError
+            if self.path == '/logout':
+                from http.cookies import SimpleCookie
+                cookie = SimpleCookie(self.headers.get('Cookie', ''))
+                self.server.sessions.pop(cookie['__Host-axis'].value, None)
+                return self.page(303, '', [('Location','/login'),
+                    ('Set-Cookie','__Host-axis=; Max-Age=0; Path=/; Secure; HttpOnly; SameSite=Strict')])
             owner = s['user']
             with store.transaction() as db:
                 if self.path in ('/admin/grant','/admin/revoke','/admin/retire'):

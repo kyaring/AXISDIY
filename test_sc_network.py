@@ -102,6 +102,16 @@ def exercise(axis,tmp,launch,run):
             return False
     until(lambda: probe(8443))
     assert not probe(9443)
+    state = tmp/'mobile/.local/state/axis-client'
+    identity = (state/'identity').read_bytes()
+    client = tmp/'mobile/bin/axis-client'
+    run(client,'down','--state',state,ns='mobile')
+    assert processes['mobile'].wait(15)==0
+    assert 'axis0' not in run('ip','-br','link',ns='mobile')
+    assert addresses['home'] not in run('ip','route',ns='mobile')
+    processes['mobile'] = launch('mobile',*mount,client,'up','--state',state,'--ca',cert,'--axis',axis,'--interval','1')
+    until(lambda: probe(8443))
+    assert (state/'identity').read_bytes()==identity
     # Switch the active mobile device from its NAT uplink to the lab WAN.
     run('ip','link','add','roam','type','veth','peer','name','wan1','netns','mobile')
     run('ip','link','set','roam','master','wan')
@@ -192,6 +202,15 @@ with socket.create_connection((sys.argv[1],8445),3) as conn:
     assert all('axis0' not in run('ip','-br','link',ns=n) for n in ('vps','mobile','home'))
     assert db.execute('SELECT revoked FROM sc_devices WHERE id=?',(ids['mobile'],)).fetchone()[0]
     assert processes['mobile'].wait(5)==0
+    for node in ('bob1','bob2'):
+        local = tmp/node/'.local/state/axis-client'
+        if node == 'bob1':
+            run('ip','link','set','wan0','down',ns=node)
+        result = run(tmp/node/'bin/axis-client','logout','--state',local,'--ca',cert,ns=node)
+        assert ('false' if node == 'bob1' else 'true') in result
+        assert not (local/'identity').exists() and not (local/'network').exists()
+        assert processes[node].wait(15)==0
+        assert 'axis0' not in run('ip','-br','link',ns=node)
     for node in nodes:
         if node != 'mobile':
             web('/admin/retire','admin','-d',f"csrf={admin}&device={ids[node]}")

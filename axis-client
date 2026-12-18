@@ -12,6 +12,7 @@ import ssl
 import sys
 import subprocess
 import shutil
+import signal
 import tempfile
 import time
 from urllib.parse import urlsplit
@@ -33,11 +34,15 @@ def save(path, data):
             tmp.unlink(missing_ok=True)
 
 
-def up(opt):
+def up(opt, command_lock):
     root = opt.state
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    lock = (root/'lock').open('a')
-    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    from sc_lifecycle import lock as acquire, stopped, pause
+    lock = acquire(root, 'lock', False)
+    if opt.service and stopped(root):
+        return
+    (root/'stopped').unlink(missing_ok=True)
+    command_lock.close()
     binding = root/'binding.json'
     previous = json.loads(binding.read_bytes()) if binding.exists() else {}
     server = opt.server or previous.get('server')
@@ -51,7 +56,7 @@ def up(opt):
         raise ValueError('state already bound to a different server')
     keypath = root/'identity'
     if not keypath.exists():
-        if previous and not opt.token:
+        if not opt.token:
             raise ValueError('missing device key; enrollment token required')
         key = Ed25519PrivateKey.generate()
         save(keypath,key.private_bytes(serialization.Encoding.Raw,serialization.PrivateFormat.Raw,
@@ -83,55 +88,120 @@ def up(opt):
     engine = None
     material_registered = False
     delay = 1
-    while True:
-        try:
-            device = previous.get('device',{}).get('id')
+    try:
+        while not stopped(root):
             try:
-                result = prove('sync',device=device)
-            except PermissionError:
-                if device or not opt.token:
-                    raise
-                prove('enroll',name=opt.name,token=opt.token)
-                result = prove('sync',device=None)
-            opt.token = None
-            if opt.axis and engine is None and result.get('network_protocol') == 1:
-                from sc_network import Engine
-                engine = Engine(root/'network', opt.axis)
-            if engine and not material_registered and not result['device']['revoked']:
-                result = prove('material', device=result['device']['id'], card=engine.card)
-                material_registered = True
-            version = result['version']
-            if type(version) is not int or version < previous.get('version',0):
-                raise ValueError('configuration version rollback')
-            if previous.get('version') == version and previous['config'] != result['config']:
-                raise ValueError('configuration changed without a version increment')
-            current = dict(result,server=server,public_key=public_text(key))
-            if current != previous:
-                save(binding,json.dumps(current).encode())
-                previous = current
-            if engine:
-                if opt.once and result['config'].get('peers'):
-                    raise ValueError('active AXIS links require continuous synchronization')
-                engine.apply(result['config'])
-                if version:
-                    prove('ack',device=result['device']['id'],version=version)
-            if opt.once or result['device']['revoked']:
-                return
-            delay = 1
-            time.sleep(opt.interval)
-        except (PermissionError,ssl.SSLCertVerificationError):
-            raise
-        except (OSError,http.client.HTTPException,subprocess.SubprocessError):
-            if opt.once:
+                device = previous.get('device',{}).get('id')
+                try:
+                    result = prove('sync',device=device)
+                except PermissionError:
+                    if device or not opt.token:
+                        raise
+                    prove('enroll',name=opt.name,token=opt.token)
+                    result = prove('sync',device=None)
+                opt.token = None
+                if opt.axis and engine is None and result.get('network_protocol') == 1:
+                    from sc_network import Engine
+                    engine = Engine(root/'network', opt.axis)
+                if engine and not material_registered and not result['device']['revoked']:
+                    result = prove('material', device=result['device']['id'], card=engine.card)
+                    material_registered = True
+                version = result['version']
+                if type(version) is not int or version < previous.get('version',0):
+                    raise ValueError('configuration version rollback')
+                if previous.get('version') == version and previous['config'] != result['config']:
+                    raise ValueError('configuration changed without a version increment')
+                current = dict(result,server=server,public_key=public_text(key))
+                if current != previous:
+                    save(binding,json.dumps(current).encode())
+                    previous = current
+                if engine:
+                    if opt.once and result['config'].get('peers'):
+                        raise ValueError('active AXIS links require continuous synchronization')
+                    engine.apply(result['config'])
+                    if version:
+                        prove('ack',device=result['device']['id'],version=version)
+                if opt.once or result['device']['revoked']:
+                    return
+                delay = 1
+                pause(root, opt.interval)
+            except (PermissionError,ssl.SSLCertVerificationError):
                 raise
-            time.sleep(delay)
-            delay = min(60,delay*2)
+            except (OSError,http.client.HTTPException,subprocess.SubprocessError):
+                if opt.once:
+                    raise
+                pause(root, delay)
+                delay = min(60,delay*2)
+    finally:
+        if engine:
+            engine.stop()
+
+
+def logout(opt):
+    root = opt.state
+    binding = root/'binding.json'
+    previous = json.loads(binding.read_bytes()) if binding.exists() else {}
+    server = opt.server or previous.get('server')
+    if not server:
+        from sc_origin import SERVER
+        server = SERVER or opt.server_file.read_text().strip()
+    uri = urlsplit(server)
+    if uri.scheme != 'https' or not uri.hostname or uri.username or uri.password or uri.path not in ('','/') or uri.query or uri.fragment:
+        raise ValueError('expected an HTTPS origin')
+    if previous and previous['server'] != server:
+        raise ValueError('state already bound to a different server')
+    keypath = root/'identity'
+    if not keypath.exists():
+        return False
+    key = Ed25519PrivateKey.from_private_bytes(keypath.read_bytes())
+    from sc_identity import public_text
+    if previous.get('public_key') != public_text(key):
+        previous = {}
+    ctx = ssl.create_default_context(cafile=opt.ca)
+
+    def post(route, fields):
+        conn = http.client.HTTPSConnection(uri.hostname,uri.port,context=ctx,timeout=10)
+        try:
+            conn.request('POST','/api/'+route,json.dumps(fields),{'Content-Type':'application/json'})
+            response = conn.getresponse()
+            if response.status == 403:
+                raise PermissionError('device or token rejected')
+            if response.status >= 500:
+                raise ConnectionError('server unavailable')
+            if response.status not in (200,201):
+                raise ValueError('invalid server response')
+            return json.loads(response.read())
+        finally:
+            conn.close()
+
+    def prove(route, **fields):
+        return post(route,signed(key,route,challenge=post('challenge',{})['challenge'],**fields))
+
+    if opt.command == 'logout':
+        confirmed = False
+        try:
+            result = prove('logout', device=previous.get('device', {}).get('id'))
+            confirmed = result.get('data_plane_confirmed', False)
+            for _ in range(10):
+                if confirmed:
+                    break
+                time.sleep(.2)
+                result = prove('logout', device=previous.get('device', {}).get('id'))
+                confirmed = result.get('data_plane_confirmed', False)
+        except (OSError, ValueError, http.client.HTTPException):
+            pass
+        return confirmed
+
 
 
 if __name__ == '__main__':
     os.umask(0o077)
+    def terminate(signum, frame):
+        raise SystemExit(0)
+    signal.signal(signal.SIGTERM, terminate)
     parser = argparse.ArgumentParser()
-    parser.add_argument('command',choices=['up'])
+    parser.add_argument('command',choices=['up','down','logout'])
+    parser.add_argument('--service', action='store_true', help='respect persisted stop state on service restart')
     parser.add_argument('--server')
     parser.add_argument('--server-file',type=Path,default=Path('/etc/axis-client/server'))
     parser.add_argument('--state',type=Path,default=Path.home()/'.local/state/axis-client')
@@ -147,6 +217,23 @@ if __name__ == '__main__':
     if args.token == '-':
         args.token = getpass.getpass('Token: ') if sys.stdin.isatty() else sys.stdin.readline().strip()
     try:
-        up(args)
+        from sc_lifecycle import prepare, lock, stop, erase
+        prepare(args.state)
+        with lock(args.state, 'command.lock') as command_lock:
+            if args.command == 'up':
+                up(args, command_lock)
+            else:
+                with stop(args.state):
+                    if args.command == 'logout':
+                        try:
+                            # stop already holds the instance lock; use a separate request helper.
+                            confirmed = logout(args)
+                        except (OSError, ValueError, http.client.HTTPException):
+                            confirmed = False
+                        finally:
+                            erase(args.state)
+                        print(json.dumps(dict(server_data_plane_confirmed=bool(confirmed), local_cleanup=True)))
+                    else:
+                        print('stopped; identity retained')
     except (ValueError,OSError,http.client.HTTPException) as error:
         sys.exit(str(error))

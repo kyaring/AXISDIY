@@ -19,7 +19,7 @@ from sc_identity import signed
 from sc_web import Accounts, digest
 
 
-def run(root):
+def run(root, lifecycle=False):
     cert, key = root/'cert', root/'key'
     subprocess.run(['openssl','req','-x509','-newkey','rsa:2048','-nodes','-days','1',
                     '-subj','/CN=localhost','-addext','subjectAltName=DNS:localhost',
@@ -153,6 +153,40 @@ def run(root):
                 finally:
                     daemon.terminate()
                     daemon.wait(timeout=12)
+            if lifecycle:
+                # Web logout invalidates exactly one session and requires CSRF.
+                other = login('alice')
+                assert request('/logout',dict(csrf='wrong'),a)[0]==403
+                assert request('/logout',dict(csrf=ca),a)[0]==303
+                assert request('/devices',cookie=a)[0]==401
+                assert request('/devices',cookie=other)[0]==200
+                assert request('/api/sync',proof('sync',device=device['id']),api=True)[0]==200
+                def command(op, *more):
+                    return ['./axis-client',op,'--state',str(state),'--ca',str(cert),*more]
+                before = (state/'identity').read_bytes()
+                daemon = subprocess.Popen(command('up','--interval','1'))
+                try:
+                    time.sleep(.3)
+                    assert subprocess.run(command('up','--once'),capture_output=True).returncode != 0
+                    with concurrent.futures.ThreadPoolExecutor(4) as pool:
+                        results = list(pool.map(lambda _: subprocess.run(command('down'),capture_output=True).returncode,range(4)))
+                    assert results == [0]*4
+                    daemon.wait(timeout=15)
+                    assert (state/'identity').read_bytes()==before
+                    subprocess.run(command('up','--service','--once'),check=True)
+                    assert (state/'stopped').exists()
+                    subprocess.run(command('up','--once'),check=True)
+                    assert not (state/'stopped').exists()
+                    assert (state/'identity').read_bytes()==before
+                    result = subprocess.run(command('logout'),check=True,capture_output=True,text=True)
+                    assert 'false' in result.stdout # no S data-plane worker in this fixture
+                    assert not (state/'identity').exists() and not binding.exists()
+                    assert subprocess.run(command('up','--once'),capture_output=True).returncode != 0
+                    subprocess.run(command('logout'),check=True)
+                finally:
+                    if daemon.poll() is None:
+                        daemon.terminate()
+                        daemon.wait(timeout=15)
             request('/unknown?token='+token)
             for secret in (token,old,withdrawn,race,password):
                 assert secret.encode() not in log.read_bytes()
