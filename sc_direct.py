@@ -25,6 +25,7 @@ def parse_legacy_material(card):
     try:
         raw = base64.b64decode(card, validate=True)
         text = raw.decode('ascii').strip()
+        text = text.rstrip('\n')
         if len(text) != 2 * (32 + 1312 + 1184 + 2420) or any(c not in '0123456789abcdefABCDEF' for c in text):
             return None
         data = bytes.fromhex(text)
