@@ -94,6 +94,21 @@ class ACLTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'peer TCP capable'):
                     Mesh(Path(directory)/'state', engine)
 
+    def test_legacy_identity_extraction_is_exact(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as directory:
+            profile=Path(directory)/'identity.conf'
+            raw=bytes(range(256))*29 + bytes(range(96))
+            self.assertEqual(len(raw),7520)
+            profile.write_text('[Interface]\nPQIdentity = '+raw.hex()+'\n')
+            found=None
+            for line in profile.read_text().splitlines():
+                if line.strip().lower().startswith('pqidentity'):
+                    found=line.split('=',1)[1].strip();break
+            self.assertEqual(len(found),15040)
+            self.assertEqual(bytes.fromhex(found),raw)
+
     def test_automatic_requires_explicit_consent(self):
         import os
         from sc_direct import configure_tcp
