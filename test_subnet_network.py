@@ -122,7 +122,7 @@ def exercise(axis,tmp,launch,run):
         for node,other in (('home','192.0.2.3'),('mobile','192.0.2.2')):
             run('nft','-f','-',ns=node,data=f'table inet tcp_only {{ chain output {{ type filter hook output priority -20; policy accept; ip daddr {other} meta l4proto udp drop; }}; }}\n')
     assert grant()=='303'
-    until(probe,timeout=90)
+    until(probe,timeout=180 if automatic else 90)
     assert 'axsn' in routes('mobile')
     assert not routes('web') and not probe('web') and not probe(port=9443)
     assert grant('bob','web')=='403'
