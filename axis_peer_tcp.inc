@@ -1,8 +1,14 @@
 /* Peer TCP is a separate authenticated AXIS session; never a hub relay.
  * Explicit IPv4 candidates: AXIS_PEER_TCP_FILE lines "overlay-ip outer-ip port".
- * Listener: AXIS_PEER_TCP_PORT. Only the lower roster index dials.
+ * Explicit mode: only lower roster index dials the listener.
+ * Automatic mode: both bind AXIS_PEER_TCP_PORT and dial at shared 4-second
+ * UTC boundaries. Only the lower index initiates AXIS authentication.
+ * No listener in automatic mode: the fixed TCP four-tuple admits one socket.
  */
+#include <time.h>
 static int peer_listener = -1;
+static int peer_auto, peer_port;
+static time_t peer_round, peer_loaded;
 static Addr peer_candidates[LIMIT];
 static int64_t peer_retry[LIMIT];
 
@@ -27,7 +33,7 @@ static void peer_attach(Stream *s, int fd, Addr *addr, int expected) {
     s->purpose = 1;
     s->peer = expected;
     s->active = 1;
-    s->deadline = now + 5000;
+    s->deadline = now + (peer_auto ? 3000 : 5000);
     if (axis_device_init(&s->dev, hub_private, network->count)) {
         s->fail = 1;
         return;
@@ -43,7 +49,7 @@ static void peer_attach(Stream *s, int fd, Addr *addr, int expected) {
         if (i == expected)
             s->remote = p;
     }
-    if (expected >= 0) {
+    if (expected >= 0 && (!peer_auto || local_id < expected)) {
         axis_keypair *kp = tx(s);
         if (kp)
             axis_keypair_put(kp);
@@ -62,19 +68,9 @@ static void peer_accept(void) {
         }
     close(fd);
 }
-static void peer_init(void) {
-    const char *port_text = getenv("AXIS_PEER_TCP_PORT");
-    const char *file = getenv("AXIS_PEER_TCP_FILE");
-    if (port_text) {
-        char *end;
-        long p = strtol(port_text, &end, 10);
-        CHECK(*port_text && !*end && p > 0 && p <= 65535, "invalid peer TCP port");
-        Addr addr = {0};
-        addr.v4.sin_family = AF_INET;
-        addr.v4.sin_port = htons(p);
-        peer_listener = bound(0, SOCK_STREAM, addr);
-        CHECK(peer_listener >= 0, "cannot bind peer TCP listener");
-    }
+static void peer_load(void) {
+    const char *file = getenv(peer_auto ? "AXIS_PEER_TCP_AUTO_FILE" : "AXIS_PEER_TCP_FILE");
+    if (peer_auto) memset(peer_candidates, 0, sizeof peer_candidates);
     if (!file)
         return;
     FILE *in = fopen(file, "r");
@@ -102,10 +98,34 @@ static void peer_init(void) {
     CHECK(!ferror(in), "cannot read peer TCP candidates");
     fclose(in);
 }
+static void peer_init(void) {
+    const char *p = getenv("AXIS_PEER_TCP_PORT");
+    peer_auto = getenv("AXIS_PEER_TCP_AUTO_FILE") != NULL;
+    if (p) {
+        char *end;
+        long n = strtol(p, &end, 10);
+        CHECK(*p && !*end && n > 0 && n <= 65535, "invalid peer TCP port");
+        peer_port = n;
+        if (!peer_auto) {
+            Addr a = {0};
+            a.v4.sin_family = AF_INET;
+            a.v4.sin_port = htons(n);
+            peer_listener = bound(0, SOCK_STREAM, a);
+            CHECK(peer_listener >= 0, "cannot bind peer TCP listener");
+        }
+    }
+    peer_load();
+}
 static void peer_tick(void) {
+    time_t wall = time(NULL);
+    if (peer_auto && peer_loaded != wall) {
+        peer_loaded = wall;
+        peer_load();
+    }
     for (int j = 1; j < slots; j++) {
         Stream *s = streams + j;
-        if (!s->active || s->fail || !s->remote || now < s->ping)
+        if (!s->active || s->fail || !s->remote || now < s->ping ||
+            (peer_auto && local_id > s->peer && !s->auth_started))
             continue;
         axis_keypair *kp = tx(s);
         if (kp) {
@@ -114,7 +134,12 @@ static void peer_tick(void) {
             s->ping = now + 1000;
         }
     }
-    for (int i = local_id + 1; i < network->count; i++) {
+    if (peer_auto) {
+        if (wall % 4 || peer_round == wall) return;
+        peer_round = wall;
+    }
+    for (int i = peer_auto ? 0 : local_id + 1; i < network->count; i++) {
+        if (i == local_id) continue;
         if (!peer_candidates[i].sa.sa_family || peer_stream(i) || now < peer_retry[i])
             continue;
         peer_retry[i] = now + 2000;
@@ -124,6 +149,17 @@ static void peer_tick(void) {
             int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
             if (fd < 0)
                 break;
+            if (peer_auto) {
+                int one = 1;
+                Addr source = {0};
+                source.v4.sin_family = AF_INET;
+                source.v4.sin_port = htons(peer_port);
+                if (setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one) ||
+                    bind(fd, &source.sa, sizeof(struct sockaddr_in))) {
+                    close(fd);
+                    break;
+                }
+            }
             if (!connect(fd, &peer_candidates[i].sa, sizeof(struct sockaddr_in)) || errno == EINPROGRESS)
                 peer_attach(streams + j, fd, peer_candidates + i, i);
             else

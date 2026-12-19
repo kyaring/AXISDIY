@@ -71,6 +71,17 @@ def up(opt, command_lock):
     def post(route, fields):
         conn = http.client.HTTPSConnection(uri.hostname,uri.port,context=ctx,timeout=10)
         try:
+            if route == 'tcp-observe':
+                sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                try:
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                    sock.settimeout(3)
+                    sock.bind(('0.0.0.0', tcp_cfg['port']))
+                    sock.connect((uri.hostname, uri.port or 443))
+                    conn.sock = ctx.wrap_socket(sock, server_hostname=uri.hostname)
+                except BaseException:
+                    sock.close()
+                    raise
             conn.request('POST','/api/'+route,json.dumps(fields),{'Content-Type':'application/json'})
             response = conn.getresponse()
             if response.status == 403:
@@ -88,11 +99,12 @@ def up(opt, command_lock):
 
     if opt.mode == 'direct':
         from sc_direct import configure_tcp
-        configure_tcp(root, opt.peer_tcp_port, opt.peer_tcp_file, opt.peer_tcp_disable)
+        tcp_cfg = configure_tcp(root, opt.peer_tcp_port, opt.peer_tcp_file, opt.peer_tcp_disable)
     elif opt.peer_tcp_port is not None or opt.peer_tcp_file or opt.peer_tcp_disable:
         raise ValueError('peer TCP options require direct mode')
     engine = None
     material_registered = False
+    next_observe = 0
     delay = 1
     try:
         while not stopped(root):
@@ -119,6 +131,12 @@ def up(opt, command_lock):
                 if engine and not material_registered and not result['device']['revoked']:
                     result = prove('material', device=result['device']['id'], card=engine.card)
                     material_registered = True
+                if opt.mode == 'direct' and tcp_cfg.get('port') and not tcp_cfg.get('file') and not result['device']['revoked'] and time.monotonic() >= next_observe:
+                    next_observe = time.monotonic() + 10
+                    try:
+                        prove('tcp-observe', device=result['device']['id'])
+                    except (OSError, http.client.HTTPException):
+                        pass  # Expiring candidates close TCP discovery on failure.
                 version = result['version']
                 if type(version) is not int or version < previous.get('version',0):
                     raise ValueError('configuration version rollback')
@@ -220,7 +238,7 @@ if __name__ == '__main__':
     parser.add_argument('--state',type=Path,default=Path.home()/'.local/state/axis-client')
     parser.add_argument('--axis')
     parser.add_argument('--mode',choices=['legacy','direct'],default='legacy')
-    parser.add_argument('--peer-tcp-port', type=int, help='explicit IPv4 TCP listener port (persisted)')
+    parser.add_argument('--peer-tcp-port', type=int, help='IPv4 TCP data port; automatic discovery without --peer-tcp-file (persisted)')
     parser.add_argument('--peer-tcp-file', type=Path, help='explicit IPv4 candidate file (persisted absolute path; restart to reload)')
     parser.add_argument('--peer-tcp-disable', action='store_true', help='clear persisted peer TCP configuration')
     parser.add_argument('--ca')

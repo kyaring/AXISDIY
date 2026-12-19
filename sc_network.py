@@ -20,6 +20,7 @@ def schema(db):
     db.execute('CREATE TABLE IF NOT EXISTS sc_direct_status(device INTEGER PRIMARY KEY, required INTEGER, deadline INTEGER, status TEXT)')
     db.execute('CREATE TABLE IF NOT EXISTS sc_material(device INTEGER PRIMARY KEY, card TEXT UNIQUE, pair TEXT, applied INTEGER)')
     db.execute('CREATE TABLE IF NOT EXISTS sc_retired(device INTEGER PRIMARY KEY)')
+    db.execute('CREATE TABLE IF NOT EXISTS sc_tcp_candidates(device INTEGER PRIMARY KEY, ip TEXT, port INTEGER, expires INTEGER)')
     db.execute('CREATE TABLE IF NOT EXISTS sc_grants(src INTEGER, dst INTEGER, proto TEXT, port INTEGER, PRIMARY KEY(src,dst,proto,port))')
     db.execute('CREATE TABLE IF NOT EXISTS sc_policy(id INTEGER PRIMARY KEY, desired INTEGER, applied INTEGER)')
     db.execute('INSERT OR IGNORE INTO sc_policy VALUES(1,0,NULL)')

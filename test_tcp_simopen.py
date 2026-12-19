@@ -33,7 +33,12 @@ time.sleep(max(0,{start}-time.time()))
 try:
  s.connect(({remote!r},{port}))
  s.sendall(b'simopen')
- data=s.recv(7)
+ data=b''
+ while len(data)<7:
+  chunk=s.recv(7-len(data))
+  if not chunk:
+   break
+  data+=chunk
  result={{'ok':data==b'simopen','local':s.getsockname(),'peer':s.getpeername()}}
 except OSError as e:
  result={{'ok':False,'error':str(e)}}
@@ -45,14 +50,15 @@ Path({str(output)!r}).write_text(json.dumps(result))
             assert p.returncode == 0
         pair = [json.loads((root/f'{trial}-{n}.json').read_text()) for n in ('home','mobile')]
         results.append(dict(block_initial_syn=blocked, endpoints=pair))
-        if blocked:
-            assert not any(p['ok'] for p in pair)
     report = dict(
         conditions='Linux netfilter masquerade; explicit assumed port-preserving TCP candidate 43100/43101; no UDP-derived candidate; no DNAT; concurrent connect with bound local ports',
         limitation='Transport socket experiment only, not implemented in the AXIS peer dialer; mapping discovery and non-port-preserving NAT not covered',
         trials=results)
     (root/'simopen.json').write_text(json.dumps(report,indent=2)+'\n')
     print(json.dumps(report), flush=True)
+    # Persist both outcomes before asserting, so failed runs retain evidence.
+    assert all(p['ok'] for p in results[0]['endpoints']), 'permissive NAT did not establish both directions'
+    assert not any(p['ok'] for p in results[1]['endpoints']), 'blocked initial SYN unexpectedly established TCP'
 
 
 if __name__ == '__main__':

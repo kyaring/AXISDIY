@@ -11,11 +11,11 @@ def replace(text, old, new):
 def transform(name, text):
     if name == 'main.c':
         return replace(text, '    if (argc < 2 || !strcmp(argv[1], "--help")) {',
-                       '    if (argc == 2 && !strcmp(argv[1], "--peer-tcp-version")) {\n        puts("axis-peer-tcp-v1");\n        return 0;\n    }\n    if (argc < 2 || !strcmp(argv[1], "--help")) {')
+                       '    if (argc == 2 && !strcmp(argv[1], "--peer-tcp-version")) {\n        puts("axis-peer-tcp-v2");\n        return 0;\n    }\n    if (argc < 2 || !strcmp(argv[1], "--help")) {')
     if name == 'transport.h':
         text = replace(text, 'CHANNELS = 2 * FAMILIES + LIMIT + CONNECTIONS',
                        'CHANNELS = 2 * FAMILIES + LIMIT + CONNECTIONS + 1')
-        text = replace(text, 'int fd, f, active, fail;', 'int fd, f, active, fail, purpose, ready;\n    int64_t ping;')
+        text = replace(text, 'int fd, f, active, fail;', 'int fd, f, active, fail, purpose, ready, auth_started;\n    int64_t ping;')
         return text + '\nint peer_send(int, const void *, size_t);\n'
     if name == 'node.c':
         return replace(text, '        if (l->active >= 0)\n            send_udp',
@@ -36,6 +36,7 @@ def transform(name, text):
                         return 0;
                 s->remote = peer;
                 s->peer = i;
+                s->auth_started = 1;
             }
             emit(s, &out);
             return 1;
