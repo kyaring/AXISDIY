@@ -443,7 +443,13 @@ def worker(root, network_state, axis, endpoint):
                                 for r in devices:
                                     path = network_state/f"card-{r['id']}.json"
                                     raw = base64.b64decode(r['card'],validate=True)
-                                    if json.loads(raw)['address'] != str(ipaddress.IPv4Interface(r['address']).ip):
+                                    try:
+                                        mesh_card = json.loads(raw)
+                                    except (ValueError, UnicodeDecodeError):
+                                        # Legacy card during explicit migration: cannot
+                                        # synthesize a Mesh card here without device key.
+                                        raise ValueError('legacy card requires device migration before direct startup')
+                                    if mesh_card['address'] != str(ipaddress.IPv4Interface(r['address']).ip):
                                         raise ValueError('Mesh address does not match registered device')
                                     write(path,raw)
                                     cards.append(path)
