@@ -115,12 +115,21 @@ class Accounts(Registry):
                 raise PermissionError
             if operation == 'material':
                 card = fields['card']
-                if not 0 < len(base64.b64decode(card, validate=True)) <= 16384:
+                raw_card = base64.b64decode(card, validate=True)
+                if not 0 < len(raw_card) <= 16384:
                     raise ValueError
-                if db.execute('INSERT OR IGNORE INTO sc_material(device,card) VALUES(?,?)',(device['id'],card)).rowcount:
+                row = db.execute('SELECT card FROM sc_material WHERE device=?', (device['id'],)).fetchone()
+                if row is None:
+                    db.execute('INSERT INTO sc_material(device,card) VALUES(?,?)',(device['id'],card))
                     db.execute('UPDATE sc_policy SET desired=desired+1')
-                if not db.execute('SELECT 1 FROM sc_material WHERE device=? AND card=?',(device['id'],card)).fetchone():
-                    raise PermissionError
+                elif row[0] != card:
+                    # Direct migration: accept only a Mesh card cryptographically derived
+                    # from the legacy public identity already bound to this device.
+                    from sc_direct import migrated_material_matches
+                    if not migrated_material_matches(row[0], card, device['address']):
+                        raise PermissionError
+                    db.execute('UPDATE sc_material SET card=?, pair=NULL, applied=NULL WHERE device=?',(card,device['id']))
+                    db.execute('UPDATE sc_policy SET desired=desired+1')
             if operation == 'ack':
                 if type(fields['version']) is not int or not cfg or fields['version'] != cfg[0]:
                     return {'confirmed':False}

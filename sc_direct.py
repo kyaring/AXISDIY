@@ -20,6 +20,48 @@ TTL = 60
 RENEW = 10
 
 
+def parse_legacy_material(card):
+    """Return (node_hex, auth_bytes) for the v13 standalone public card, else None."""
+    try:
+        raw = base64.b64decode(card, validate=True)
+        text = raw.decode('ascii').strip()
+        if len(text) != 2 * (32 + 1312 + 1184 + 2420) or any(c not in '0123456789abcdefABCDEF' for c in text):
+            return None
+        data = bytes.fromhex(text)
+    except (ValueError, UnicodeDecodeError):
+        return None
+    return data[:32].hex(), data[32:32 + 1312 + 1184]
+
+
+def parse_mesh_material(card):
+    """Return (node_hex, auth_bytes, address) for a signed Mesh member card."""
+    try:
+        raw = base64.b64decode(card, validate=True)
+        obj = json.loads(raw)
+        key = obj['key']
+        pq = bytes.fromhex(obj['pq'])
+        address = obj['address']
+        if len(key) != 64 or any(c not in '0123456789abcdef' for c in key):
+            return None
+        if len(pq) != 1312 + 1184 + 2420:
+            return None
+        return key, pq[:1312 + 1184], address
+    except (ValueError, KeyError, TypeError, UnicodeDecodeError):
+        return None
+
+
+def is_mesh_material(card):
+    return parse_mesh_material(card) is not None
+
+
+def migrated_material_matches(legacy_card, mesh_card, address):
+    legacy = parse_legacy_material(legacy_card)
+    mesh = parse_mesh_material(mesh_card)
+    if not legacy or not mesh:
+        return False
+    return legacy[0] == mesh[0] and legacy[1] == mesh[1] and mesh[2] == str(ipaddress.IPv4Interface(address).ip)
+
+
 class LeaseExpired(ValueError):
     """A valid but expired lease requires renewal before acknowledging it."""
 
@@ -205,8 +247,14 @@ class Client(Mesh):
                         else:
                             raise ValueError('legacy PQIdentity missing')
                     write(candidate, self.cli('migrate-card', legacy_raw, own))
-                if candidate.read_bytes().strip() != raw.strip():
-                    raise ValueError('legacy Mesh card does not match registered material')
+                candidate_obj = json.loads(candidate.read_bytes())
+                if not is_mesh_material(base64.b64encode(candidate.read_bytes()).decode()):
+                    raise ValueError('migrated Mesh card is malformed')
+                if raw.strip().startswith(b'{'):
+                    if candidate.read_bytes().strip() != raw.strip():
+                        raise ValueError('registered Mesh card mismatch')
+                elif not migrated_material_matches(base64.b64encode(raw).decode(), base64.b64encode(candidate.read_bytes()).decode(), own):
+                    raise ValueError('legacy registered card does not match migration')
                 if not (self.root/'node.pq').exists():
                     if not legacy_raw.is_file():
                         raise ValueError('legacy identity unavailable for key migration')

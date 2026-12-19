@@ -109,6 +109,23 @@ class ACLTests(unittest.TestCase):
             self.assertEqual(len(found),15040)
             self.assertEqual(bytes.fromhex(found),raw)
 
+    def test_legacy_material_matches_migrated_mesh_card(self):
+        import base64, json, subprocess, tempfile
+        from pathlib import Path
+        from sc_direct import migrated_material_matches
+        root=Path('/opt/dev/axis-evidence/switch-check/migrate-test')
+        if not (root/'raw.pq').exists():
+            self.skipTest('local migration fixture unavailable')
+        engine='/opt/dev/axis-evidence/switch-check/engine6/axis-mesh'
+        if not Path(engine).exists():
+            self.skipTest('local migration engine unavailable')
+        with tempfile.TemporaryDirectory() as d:
+            t=Path(d);(t/'raw').write_bytes((root/'raw.pq').read_bytes());(t/'raw').chmod(0o600)
+            card=subprocess.check_output([engine,'--home',str(t),'migrate-card',str(t/'raw'),'10.78.0.1'])
+            legacy=base64.b64encode((root/'legacy.conf.pub').read_bytes()).decode()
+            self.assertTrue(migrated_material_matches(legacy,base64.b64encode(card).decode(),'10.78.0.1'))
+            self.assertFalse(migrated_material_matches(legacy,base64.b64encode(card).decode(),'10.78.0.2'))
+
     def test_automatic_requires_explicit_consent(self):
         import os
         from sc_direct import configure_tcp
