@@ -1,0 +1,32 @@
+# AXIS 线上 direct 重部署记录
+
+日期：2026-12-19。用户明确要求清除旧线上 S/C 并重新部署；本轮已按该要求执行，旧 S/C 数据库、身份、状态和旧服务配置已清除，不保留旧设备身份。新数据库从 Web 注册重新创建。
+
+## 已部署配置
+
+- OCI S：`/opt/axis-sc-preview/axis-server`（`--sc --mode direct`），`axis-sc-s`（`--sc-agent --mode direct --endpoint 141.148.224.55`），`axis-sc-s` 隔离网络通过 pasta 转发 TCP/UDP 42421；引擎 `/opt/axis-sc-s/axis`，能力 `axis-peer-tcp-v3`。
+- OCI 测试 C：`/opt/axis-sc-proof/axis-client`（`--mode direct --server https://141.148.224.55:18445`），引擎 `/opt/axis-sc-proof/axis`。
+- wjy C：`/opt/axis-sc-c/axis-client`（`--mode direct --server https://141.148.224.55:18445`），引擎 `/opt/axis-sc-c/axis`。
+- Web 入口保持 `https://141.148.224.55:18445/`，管理员 `/admin/login`。使用原 TLS 证书/CA；管理员账号及密码环境文件沿用既有部署（不是本轮新建）。
+- S/C 均以隔离 user/network namespace 运行，`/run/axis` 每服务独立挂载；未修改路由器或宿主机防火墙。
+
+## 本轮修复的部署缺口
+
+1. direct hub 原代码只绑定签名公网地址；隔离 namespace 内没有该地址，绑定失败。已让 hub 优先绑定签名地址，绑定失败时回退到通配地址并保留 42421 端口，公网由 pasta 转发。修复已提交 main。
+2. direct 模式启动参数和 drop-in 需要显式 `--mode direct --server https://141.148.224.55:18445`，已配置；旧的 legacy 参数和旧服务 drop-in 已替换。
+3. OCI 时钟无 NTP，曾落后 wjy 约 116 秒，导致 C 将 60 秒签名租约判为过期；已将 OCI 时钟校到当前时间后重新测试。后续部署需保持两端时钟同步。
+
+## 验收结果
+
+- OCI `axis-sc-preview`、`axis-sc-s`、`axis-sc-proof`、`axis-sc-proof-data` 均 active；wjy `axis-sc-c`、`axis-sc-c-network` active。
+- S namespace 中 `axis` 监听 `0.0.0.0:42421`（TCP/UDP），S namespace 无 TUN/axis0，证明 S 不承载业务转发。
+- Web 注册 alice，领取两个一次性 token，分别在 wjy 与 OCI 测试 C 上入网；设备地址为 `10.78.0.1/32` 与 `10.78.0.2/32`，均为 direct 配置。
+- 管理员通过真实 HTTPS 会话授予 wjy(1) → OCI 测试 C(2) TCP 18081；两端 `sc_direct_status` 确认配置，wjy 路由到 `10.78.0.2`，nft `grants_v2` 有精确 TCP 18081 授权。
+- wjy C namespace 实际访问 `http://10.78.0.2:18081/` 返回 `AXIS SC two-host proof; source=10.78.0.1`；两台设备 Mesh 日志显示 IPv4 direct 路径建立。
+- Web 公网访问返回 HTTP 200；本机 OCI 与 wjy 时钟校时后已无租约时钟漂移问题。
+
+## 证据与边界
+
+本轮操作未将数据库、身份私钥或 token 写入仓库或交付卡；临时 token 文件已清理。线上仍是 OCI 同机测试 C + wjy C 的两节点验证，不代表三台独立物理设备或真实运营商网络验收。自动 TCP 仍默认关闭，当前使用 UDP direct 数据面。历史 legacy 服务的旧数据库和旧身份已按要求清除，旧非 SC 服务（axis-three 等）未触碰。
+
+部署代码基线：main `5acaae3`（含 hub 端口回退修复）；引擎 SHA256 `35ed05492285e462c2d4370b5e7524cda37cecd1dd1e520d1a2625474b157491`。
