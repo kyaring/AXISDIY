@@ -409,9 +409,10 @@ def worker(root, network_state, axis, endpoint):
     network_state = Path(network_state).resolve()
     engine = Mesh(network_state,axis)
     import socket
+    host = endpoint.rsplit(':',1)[0] if endpoint.count(':') == 1 else endpoint.strip('[]')
     with store.transaction() as db:
         db.executemany('INSERT OR IGNORE INTO sc_subnet_protected VALUES(?)',
-                       [(r[4][0]+'/32',) for r in socket.getaddrinfo(endpoint,None,socket.AF_UNSPEC) if r[0] == socket.AF_INET])
+                       [(r[4][0]+'/32',) for r in socket.getaddrinfo(host,None,socket.AF_UNSPEC) if r[0] == socket.AF_INET])
     with (network_state/'agent.lock').open('a') as lock:
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         keypath = network_state/'lease.key'
@@ -420,7 +421,7 @@ def worker(root, network_state, axis, endpoint):
             write(keypath,key.private_bytes(serialization.Encoding.Raw,serialization.PrivateFormat.Raw,serialization.NoEncryption()))
         key = Ed25519PrivateKey.from_private_bytes(keypath.read_bytes())
         hubcard = network_state/'hub.card'
-        write(hubcard,engine.cli('hub-init',endpoint))
+        write(hubcard,engine.cli('hub-init',host))
         last_members = None
         bundle_data = ('','')
         next_renew = 0
