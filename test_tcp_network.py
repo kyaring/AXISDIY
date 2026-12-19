@@ -169,6 +169,8 @@ while True:
         print('Transient control database writer did not terminate lease worker',flush=True)
     run('ip','link','set','eth0','down',ns='mobile')
     assert not probe()
+    if automatic:
+        time.sleep(6)  # exceed the native 5s liveness deadline before reconnecting
     start = time.monotonic()
     run('ip','link','set','eth0','up',ns='mobile')
     run('ip','route','replace','default','via','10.8.2.1',ns='mobile')
