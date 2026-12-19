@@ -1,6 +1,6 @@
 # 卡9自动TCP候选实现与验收
 
-入口：`axis-client up --mode direct --peer-tcp-port 42422 ...`，不传候选文件即启用自动模式。显式 `--peer-tcp-file` 保留旧模式；禁用使用 `--peer-tcp-disable`。配置持久化，down/up复用。引擎能力升级为 `axis-peer-tcp-v2`，新适配器拒绝旧引擎。
+当前返修入口：`axis-client up --mode direct --peer-tcp-port 42422 --peer-tcp-auto ...`，自动模式默认关闭并明确为实验性。下文 v2 验收是历史记录，不代表 v3 返修已经通过；最终结果见返修记录。显式 `--peer-tcp-file` 保留旧模式；禁用使用 `--peer-tcp-disable`。配置持久化，down/up复用。引擎能力升级为 `axis-peer-tcp-v2`，新适配器拒绝旧引擎。
 
 ## 数据端口观察与协调
 

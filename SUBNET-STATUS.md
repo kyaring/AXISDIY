@@ -1,5 +1,7 @@
 # 卡10：IPv4 子网代理
 
+> 本文的 v1 构建、独立分支及原实验记录属于历史基线。主分支已整合 TCP；当前构建能力、自动模式显式开关及自动 TCP＋子网返修验收以 [TCP 返修记录](TCP-REPAIR.md) 为准，早期组合以 [联合验收](JOINT-VALIDATION.md) 为准。
+
 基线 main：15dac3e6ed51af5eba566ec35642d2e897e8b238。
 本实现位于独立 deva/axis-subnet；不包含另一路 axis-direct 的后续 TCP 修改。
 

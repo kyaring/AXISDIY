@@ -2,6 +2,22 @@
 
 整合基线：主分支 bc4c4d2，子网分支提交 3c47387a5f4a9738fa9860544d748fe7e7d95997。主代理在独立工作树亲自解决四处冲突：保留 TCP 自动观察与子网声明两种签名接口、候选及子网配置字段、签名配置版本、SQLite BUSY/LOCKED 重试。没有改动生产部署。
 
+## 提交与产物对应（原联合验收阶段）
+
+| 项目 | 对应值 |
+|---|---|
+| 整合前主分支 | bc4c4d2 |
+| 子网分支 | 3c47387a5f4a9738fa9860544d748fe7e7d95997 |
+| 整合提交 | 4d077d0 |
+| 引擎 | /opt/dev/axis-evidence/engine-auto-final/axis-mesh（v2） |
+| 引擎 SHA256 | 1b8d07b90904a0bb59a906ee12858ff5433969dc26ed3e59a9b0c6ec95168d40 |
+| UDP | /opt/dev/axis-evidence/joint-subnet/udp.exit = 0；udp/acceptance.json |
+| 显式 TCP | /opt/dev/axis-evidence/joint-subnet/tcp.exit = 0；tcp/acceptance.json |
+| HTTPS | /opt/dev/axis-evidence/joint-subnet/web.exit = 0 |
+| 单元测试 | 4d077d0 整合阶段20项；之前TCP阶段13项，不能混算 |
+
+本表是原联合验收记录；v3返修、自动TCP＋子网及新计数见 [返修记录](TCP-REPAIR.md)。
+
 ## 检查结果
 
 - 整合后 20 项单元测试通过，相关 Python 编译检查与差异空白检查通过。

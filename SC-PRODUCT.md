@@ -16,4 +16,4 @@ C 是独立 Linux 客户端。自部署使用 `axis-client up --server URL --tok
 
 S 管理中心可为同账户设备分别授权 TCP/UDP 目标端口。C 使用 `axis-client up --mode direct --peer-tcp-port 42422 --peer-tcp-file /persistent/tcp-candidates`；每行填写内层 IPv4、外层 IPv4、端口。配置持久保存，文件变更后 down/up；`--peer-tcp-disable` 清除配置。`axis-client status` 查看配置意图和保存租约有效期，不代表 TCP 路径在线。应先升级所有 C 再下发新四元组授权。
 
-显式候选模式要求高 roster 索引 listener 可达。只传 `--peer-tcp-port 42422`、不传候选文件时启用自动 TCP 数据端口观察和双方同时打开；需升级 `axis-peer-tcp-v2` 引擎。支持条件、时钟要求和失败边界见[自动TCP说明](sc-tasks/9-auto.md)。已有 TCP/UDP 流同样受端侧撤销和租约到期约束。
+显式候选模式要求高 roster 索引 listener 可达。自动 TCP 默认关闭，必须显式使用 `--peer-tcp-port 42422 --peer-tcp-auto` 才启用实验性数据端口观察和双方同时打开；需升级 `axis-peer-tcp-v3` 引擎。旧的仅含端口配置不会隐式迁移为自动模式，需要用户重新明确选择。支持条件、时钟要求和失败边界见[自动TCP说明](sc-tasks/9-auto.md)。已有 TCP/UDP 流同样受端侧撤销和租约到期约束。

@@ -48,4 +48,4 @@ S 的 endpoint 是自身 IPv4/IPv6 地址，官方 hub 固定 TCP/UDP 42421。C 
 
 卡8历史边界：当时仅 UDP 授权；WAN Mesh 上游限17成员，少于2成员不启动。签名 roster 中成员地址与公开密钥对成员可见，同一部署不提供 roster 元数据的租户隔离；跨用户数据授权仍默认拒绝。测试使用真实 Linux namespace、动态 masquerade、禁止未映射 WAN INPUT 的两台独立 NAT，没有 DNAT/静态端口转发。默认无 INPUT 丢弃的早期测试出现端口映射冲突；不承诺对称 NAT 或所有防火墙均可打洞。失败必须保持无中继。
 
-卡9已增加独立认证 peer TCP 路径，配置、限制及隔离证据见 [卡9](sc-tasks/9.md)。构建须同时保留 axis_peer_tcp.py 和 axis_peer_tcp.inc；增加 transport.h 原始哈希校验。以上二进制哈希为卡8历史产物。卡9补齐 TCP/UDP 内层端口授权、已有流撤销和限时内核阻断；显式候选通过 axis-client 参数持久配置。当前新增 `axis-peer-tcp-v2` 自动观察与产品 simultaneous-open，接口与NAT限制见 [自动TCP说明](sc-tasks/9-auto.md)。
+卡9已增加独立认证 peer TCP 路径，配置、限制及隔离证据见 [卡9](sc-tasks/9.md)。构建须同时保留 axis_peer_tcp.py、axis_peer_tcp.inc 和 axis_tcp_lifecycle.inc；增加 transport.h 原始哈希校验。以上二进制哈希为卡8历史产物。卡9补齐 TCP/UDP 内层端口授权、已有流撤销和限时内核阻断；显式候选通过 axis-client 参数持久配置。当前返修要求 `axis-peer-tcp-v3`，自动观察与产品 simultaneous-open 必须显式 `--peer-tcp-auto` 启用（实验性），接口与NAT限制见 [自动TCP说明](sc-tasks/9-auto.md)。
