@@ -62,6 +62,33 @@ def transform(name, text):
     text = replace(text, 'void wan(const Policy *p,', Path(__file__).with_name('axis_peer_tcp.inc').read_text() + '\nvoid wan(const Policy *p,')
     text = replace(text, 'slots = server ? CONNECTIONS : 1;', 'slots = CONNECTIONS;')
     text = replace(text, '        node_init();', '        node_init();\n        peer_init();')
+    # Bind the server sockets on the wildcard address inside the isolated network
+    # namespace. The signed hub address remains the authenticated identity; pasta
+    # forwards the public TCP/UDP port to the namespace.
+    # Prefer the signed hub address when it exists in this namespace (isolated
+    # tests); otherwise bind wildcard and let pasta forward the public port.
+    text = replace(text,
+        '            if (!relay)\n'
+        '                udp[f] = bound(f, SOCK_DGRAM, server ? hubs[f] : a);\n'
+        '            if (server) {\n'
+        '                listener[f] = bound(f, SOCK_STREAM, hubs[f]);\n'
+        '                CHECK(udp[f] >= 0 && listener[f] >= 0, "cannot bind signed hub address");\n'
+        '            }',
+        '            Addr listen_addr = a;\n'
+        '            if (server) {\n'
+        '                listen_addr = hubs[f];\n'
+        '                if (!relay) udp[f] = bound(f, SOCK_DGRAM, listen_addr);\n'
+        '                listener[f] = bound(f, SOCK_STREAM, listen_addr);\n'
+        '                if (udp[f] < 0 || listener[f] < 0) {\n'
+        '                    if (udp[f] >= 0) { close(udp[f]); udp[f] = -1; }\n'
+        '                    if (listener[f] >= 0) { close(listener[f]); listener[f] = -1; }\n'
+        '                    memset(&listen_addr, 0, sizeof listen_addr);\n'
+        '                    listen_addr.sa.sa_family = family(f);\n'
+        '                    if (!relay) udp[f] = bound(f, SOCK_DGRAM, listen_addr);\n'
+        '                    listener[f] = bound(f, SOCK_STREAM, listen_addr);\n'
+        '                }\n'
+        '                CHECK(udp[f] >= 0 && listener[f] >= 0, "cannot bind hub listen address");\n'
+        '            } else if (!relay) udp[f] = bound(f, SOCK_DGRAM, a);')
     text = replace(text, '            node_tick();', '            node_tick();\n            peer_tick();')
     text = replace(text, '        if (poll(pf, n, delay) < 0)', '        int peer_poll = n;\n        pf[n++] = (struct pollfd){peer_listener, POLLIN, 0};\n        if (poll(pf, n, delay) < 0)')
     text = replace(text, '        now = millis();\n        for (int i = 0;', '        now = millis();\n        if (pf[peer_poll].revents & POLLIN)\n            peer_accept();\n        for (int i = 0;')
