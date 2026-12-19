@@ -28,7 +28,7 @@
 
 ## 证据与边界
 
-本轮操作未将数据库、身份私钥或 token 写入仓库或交付卡；临时 token 文件已清理。线上仍是 OCI 同机测试 C + wjy C 的两节点验证，不代表三台独立物理设备或真实运营商网络验收。自动 TCP 仍默认关闭，当前使用 UDP direct 数据面。历史 legacy 服务的旧数据库和旧身份已按要求清除，旧非 SC 服务（axis-three 等）未触碰。
+本轮操作未将数据库、身份私钥或 token 写入仓库或交付卡；临时 token 文件已清理。线上仍是 OCI 同机测试 C + wjy C 的两节点验证，不代表三台独立物理设备或真实运营商网络验收。自动 TCP 仍默认关闭，当前使用 UDP direct 数据面。历史 legacy 服务的旧数据库和旧身份已按要求清除；旧非 SC 服务（axis-three、axis-solo-*）已在 2026-12-20 清理，见下节。
 
 部署代码基线：main `5acaae3`（含 hub 端口回退修复）；引擎 SHA256 `35ed05492285e462c2d4370b5e7524cda37cecd1dd1e520d1a2625474b157491`。
 
@@ -44,3 +44,14 @@
 验收：wjy 宿主机 `ip addr` 显示 `axis1 10.78.0.1/32`；`ping 10.78.0.2` 成功（2/3，约 204 ms，首次丢包为路径重打洞）；`curl http://10.78.0.2:18081/` 返回 `AXIS SC two-host proof; source=10.78.0.1`；OCI 测试 C 侧 `ping 10.78.0.1` 2/2 成功；mesh 日志 `10.78.0.2 IPv4 direct`；`nft list table inet axis_direct` 无 axis0 规则；Web 入口 HTTP 200；配置版本持续刷新。
 
 边界：wjy 宿主 `inet filter input` 仍为 policy drop，从对端新发起到 wjy 宿主服务的入站 TCP 仍需宿主防火墙放行对应端口（已建连、ICMP 由现有规则/本表放行）；本测试仍为 OCI 测试 C + wjy C 两节点。
+
+
+## 旧 legacy 清理（2026-12-20）
+
+按用户确认，旧 `axis-three`（10.252.95.x）与 `axis-solo-*`（10.77.0.x）全部清理：
+
+- OCI 测试 C（`axis-sc-proof`）与 `axis-sc-proof-data` 也切到 OCI 宿主机网络栈；`axis-sc-proof-network`、`axis-sc-proof-ns` 停止并 disable；proof-data 直接监听 `10.78.0.2:18081`。原 unit 备份在 `/opt/axis-sc-proof/host-mode-backup/`。
+- 管理 SSH 从旧 `10.252.95.2` 迁到新组网 `10.78.0.2`：wjy `/root/.ssh/config` 的 `oci-ams-axis` 已改；OCI root `authorized_keys` 的 wjy 密钥限制改为 `from="10.78.0.1"`；管理员通过 Web 新增授权 wjy→OCI 测试 C TCP 22（与 TCP 18081 并列）。已验证 `ssh oci-ams-axis` 走 `10.78.0.2` 可用。
+- wjy 与 OCI 的 `axis-three`、`axis-solo-engine/network/ns/home-proof` 均停止并 disable；原 unit 备份在 `/opt/axis-sc-c/legacy-backup/` 与 `/opt/axis-sc-proof/legacy-backup/`，`/etc/axis-three`、`/opt/axis-solo-enroll` 文件保留未删。HWSG 侧旧节点未触碰。
+- 清理后宿主 `axis0` 名字释放，两端 C 重启后接口均回到 `axis0`（wjy 10.78.0.1/32，OCI 10.78.0.2/32），nft `inet axis_direct` 只匹配精确 `axis0`。
+- 验收：wjy 宿主 `ping 10.78.0.2` 3/3、`curl http://10.78.0.2:18081/` 返回 `source=10.78.0.1`；OCI 侧 proof-data active 并监听 `10.78.0.2:18081`；Web HTTP 200；`test` 用户 `/devices` 仍显示 2 台设备；旧服务均 inactive/disabled。

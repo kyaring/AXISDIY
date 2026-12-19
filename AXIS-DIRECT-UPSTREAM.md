@@ -44,7 +44,7 @@ axis-server --sc-agent --mode direct --root STATE --network-state MESH_STATE --a
 axis-client up --mode direct --server https://S_IP:8443 --axis /path/axis-mesh --token
 ```
 
-S 的 endpoint 是自身 IPv4/IPv6 地址，官方 hub 固定 TCP/UDP 42421。C 无需公网 endpoint 或端口转发。axis-mesh 和 axis-tun 符号链接须放一起。S 使用独立网络/挂载 namespace；C 可在独立 namespace 或宿主机网络栈运行，`/run/axis` 由服务私有挂载。宿主机运行时 C 以本机虚拟地址识别自己的 `axis*` TUN（已有 legacy `axis0` 时引擎模板 `axis%d` 自动取 `axis1`），nft ACL 只作用于该精确接口，不会影响同宿主其他 axis 接口；授权关系内的设备对可双向 ICMP echo。旧模式仍是默认 legacy；已注册状态禁止直接切换模式。
+S 的 endpoint 是自身 IPv4/IPv6 地址，官方 hub 固定 TCP/UDP 42421。C 无需公网 endpoint 或端口转发。axis-mesh 和 axis-tun 符号链接须放一起。S 使用独立网络/挂载 namespace；C 可在独立 namespace 或宿主机网络栈运行，`/run/axis` 由服务私有挂载。宿主机运行时 C 以本机虚拟地址识别自己的 `axis*` TUN（引擎模板 `axis%d` 自动取下一个空闲编号，如已有其他 axis 接口时取 `axis1`），nft ACL 只作用于该精确接口，不会影响同宿主其他 axis 接口；授权关系内的设备对可双向 ICMP echo。旧模式仍是默认 legacy；已注册状态禁止直接切换模式。
 
 卡8历史边界：当时仅 UDP 授权；WAN Mesh 上游限17成员，少于2成员不启动。签名 roster 中成员地址与公开密钥对成员可见，同一部署不提供 roster 元数据的租户隔离；跨用户数据授权仍默认拒绝。测试使用真实 Linux namespace、动态 masquerade、禁止未映射 WAN INPUT 的两台独立 NAT，没有 DNAT/静态端口转发。默认无 INPUT 丢弃的早期测试出现端口映射冲突；不承诺对称 NAT 或所有防火墙均可打洞。失败必须保持无中继。
 
