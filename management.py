@@ -202,6 +202,8 @@ def main():
                     db.execute('UPDATE sc_mode SET mode=? WHERE id=1',(args.mode,))
                 else:
                     parser.error('mode changes require a separate deployment state')
+            elif current != args.mode:
+                parser.error('mode changes require an explicit S agent migration with AXIS_MIGRATE_DIRECT=1')
             else:
                 db.execute('UPDATE sc_mode SET mode=? WHERE id=1',(args.mode,))
     if args.sc_agent:
