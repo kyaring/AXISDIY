@@ -84,6 +84,7 @@ def transform(name, text):
         '                    if (listener[f] >= 0) { close(listener[f]); listener[f] = -1; }\n'
         '                    memset(&listen_addr, 0, sizeof listen_addr);\n'
         '                    listen_addr.sa.sa_family = family(f);\n'
+        '                    *port(&listen_addr) = htons(HUB_PORT);\n'
         '                    if (!relay) udp[f] = bound(f, SOCK_DGRAM, listen_addr);\n'
         '                    listener[f] = bound(f, SOCK_STREAM, listen_addr);\n'
         '                }\n'
