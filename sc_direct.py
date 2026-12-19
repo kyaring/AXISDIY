@@ -433,6 +433,16 @@ def worker(root, network_state, axis, endpoint):
                         devices = list(db.execute('SELECT d.*,m.card FROM sc_devices d JOIN sc_material m ON m.device=d.id WHERE d.legacy_role IS NULL AND d.revoked=0 AND d.id NOT IN (SELECT device FROM sc_retired) ORDER BY d.id'))
                         material = [(r['id'],r['card']) for r in devices]
                         desired, applied = db.execute('SELECT desired,applied FROM sc_policy').fetchone()
+                        if any(not is_mesh_material(r['card']) for r in devices):
+                            # During explicit legacy-to-direct migration the S worker
+                            # waits until every active C has submitted its migrated Mesh
+                            # card. No partial roster is ever started.
+                            engine.stop()
+                            bundle_data = ('','')
+                            last_members = material
+                            next_renew = 0
+                            time.sleep(1)
+                            continue
                         if material != last_members:
                             engine.stop()
                             bundle_data = ('','')
