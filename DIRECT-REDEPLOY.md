@@ -20,7 +20,8 @@
 
 - OCI `axis-sc-preview`、`axis-sc-s`、`axis-sc-proof`、`axis-sc-proof-data` 均 active；wjy `axis-sc-c`、`axis-sc-c-network` active。
 - S namespace 中 `axis` 监听 `0.0.0.0:42421`（TCP/UDP），S namespace 无 TUN/axis0，证明 S 不承载业务转发。
-- Web 注册 alice，领取两个一次性 token，分别在 wjy 与 OCI 测试 C 上入网；设备地址为 `10.78.0.1/32` 与 `10.78.0.2/32`，均为 direct 配置。
+- Web 注册 alice 并领取两个一次性 token，分别在 wjy 与 OCI 测试 C 上入网；设备地址为 `10.78.0.1/32` 与 `10.78.0.2/32`，均为 direct 配置。
+- 随后按要求新增普通账户 `test`，将两台设备归属转入 `test`（设备名 `wjy-c`、`oci-proof-c`）；`test` 视角的 `/devices` 与 `admin` 视角的 `/admin` 均可见两台设备及授权。原 `alice` 账户保留但无设备。
 - 管理员通过真实 HTTPS 会话授予 wjy(1) → OCI 测试 C(2) TCP 18081；两端 `sc_direct_status` 确认配置，wjy 路由到 `10.78.0.2`，nft `grants_v2` 有精确 TCP 18081 授权。
 - wjy C namespace 实际访问 `http://10.78.0.2:18081/` 返回 `AXIS SC two-host proof; source=10.78.0.1`；两台设备 Mesh 日志显示 IPv4 direct 路径建立。
 - Web 公网访问返回 HTTP 200；本机 OCI 与 wjy 时钟校时后已无租约时钟漂移问题。
