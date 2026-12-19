@@ -77,7 +77,7 @@ def client_status(root):
                 version=result.get('version'))
 
 
-def acl(rules, seconds):
+def acl(rules, seconds, subnets=(), own=None, mesh=None):
     # Kernel timeouts survive a stalled sync process. No conntrack bypass of lease.
     seconds = max(0, min(TTL, int(seconds)))
     lines = ['add table inet axis_direct', 'flush table inet axis_direct',
@@ -98,6 +98,8 @@ def acl(rules, seconds):
             for proto in ('tcp', 'udp'):
                 lines.append(prefix + f' ct direction original ip saddr . ip daddr . meta l4proto . {proto} dport @grants_v2 counter accept')
                 lines.append(prefix + f' ct state established ct direction reply ip daddr . ip saddr . meta l4proto . {proto} sport @grants_v2 counter accept')
+    from sc_subnet_runtime import firewall
+    lines.extend(firewall(subnets, own, mesh, seconds))
     for chain, direction in (('input','iifname'), ('output','oifname'), ('forward','iifname'), ('forward','oifname')):
         lines.append(f'add rule inet axis_direct {chain} {direction} "axis*" counter drop')
     sp.run(['nft','-f','-'], input='\n'.join(lines)+'\n', text=True, check=True, timeout=5)
@@ -154,8 +156,21 @@ class Client(Mesh):
         super().__init__(root,axis)
         if any(link['ifname'].startswith('axis') for link in json.loads(sp.check_output(['ip','-j','link']))):
             raise ValueError('direct mode requires an unused dedicated network namespace')
+        from sc_subnet_runtime import cleanup
+        cleanup()
+        self.subnet_state = None
+        self.subnet_proc = None
+        settings = ('net.ipv4.ip_forward','net.ipv4.conf.all.rp_filter')
+        snapshot = self.root/'subnet-sysctls.json'
+        if not snapshot.exists():
+            write(snapshot,json.dumps({k:sp.check_output(['sysctl','-n',k],text=True).strip() for k in settings}).encode())
+        self.subnet_sysctls = json.loads(snapshot.read_text())
+        if set(self.subnet_sysctls) != set(settings) or any(v not in ('0','1','2') for v in self.subnet_sysctls.values()):
+            raise ValueError('invalid saved namespace settings')
+        self.protected = []
         self.fingerprint = fingerprint
         own = str(ipaddress.IPv4Interface(address).ip)
+        self.own = own
         cardpath = self.root/'member.card'
         if not cardpath.exists():
             if registered_card:
@@ -177,9 +192,25 @@ class Client(Mesh):
 
     def stop(self):
         try:
-            acl([],0)
+            acl([],0,own=getattr(self,'own',None))
         finally:
-            super().stop()
+            try:
+                proc = getattr(self,'subnet_proc',None)
+                if proc and proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(5)
+                    except sp.TimeoutExpired:
+                        proc.kill()
+                        proc.wait()
+                self.subnet_proc = None
+                from sc_subnet_runtime import cleanup
+                cleanup()
+                for k,v in getattr(self,'subnet_sysctls',{}).items():
+                    sp.run(['sysctl','-qw',k+'='+v],check=True,timeout=5)
+                self.subnet_state = None
+            finally:
+                super().stop()
 
     def apply(self, config):
         try:
@@ -240,7 +271,41 @@ class Client(Mesh):
                 time.sleep(.05)
             else:
                 raise OSError('direct interface unavailable')
-        acl(cfg['rules'],min(remaining, cfg['expires']-time.time()))
+        from sc_subnet_runtime import normalized, install
+        entries = normalized(cfg.get('subnets', []), self.own, self.protected)
+        mesh = next(x['ifname'] for x in json.loads(sp.check_output(['ip','-j','link'])) if x['ifname'].startswith('axis'))
+        import sys
+        from sc_subnet_runtime import cleanup
+        helper_state = self.root/'subnet-lease.json'
+        write(helper_state,json.dumps(dict(entries=entries,own=self.own,mesh=mesh,deadline=self.deadline)).encode())
+        if self.subnet_state != entries or (entries and (not self.subnet_proc or self.subnet_proc.poll() is not None)):
+            acl([],0,own=self.own)
+            if self.subnet_proc and self.subnet_proc.poll() is None:
+                self.subnet_proc.terminate()
+                self.subnet_proc.wait(5)
+            self.subnet_proc = None
+            cleanup()
+            if entries:
+                with (self.root/'subnet.log').open('ab',buffering=0) as log:
+                    self.subnet_proc = sp.Popen([sys.executable,'-c',
+                        'import sys; sys.path.insert(0,sys.argv[1]); from sc_subnet_runtime import supervise; supervise(sys.argv[2])',
+                        sys.path[0],str(helper_state)],stdout=log,stderr=log)
+                expected = {e['interface'] for e in entries}
+                for _ in range(100):
+                    if self.subnet_proc.poll() is not None:
+                        raise OSError('subnet helper failed; see subnet.log')
+                    present = {x['ifname'] for x in json.loads(sp.check_output(['ip','-j','link']))}
+                    if expected <= present:
+                        break
+                    time.sleep(.02)
+                else:
+                    raise OSError('subnet TUN unavailable')
+                install(entries, self.own, mesh)
+            if not entries:
+                for k,v in self.subnet_sysctls.items():
+                    sp.run(['sysctl','-qw',k+'='+v],check=True,timeout=5)
+            self.subnet_state = entries
+        acl(cfg['rules'],min(remaining, cfg['expires']-time.time()), entries, self.own, mesh)
 
 
 def worker(root, network_state, axis, endpoint):
@@ -249,6 +314,10 @@ def worker(root, network_state, axis, endpoint):
     store = Accounts(root)
     network_state = Path(network_state).resolve()
     engine = Mesh(network_state,axis)
+    import socket
+    with store.transaction() as db:
+        db.executemany('INSERT OR IGNORE INTO sc_subnet_protected VALUES(?)',
+                       [(r[4][0]+'/32',) for r in socket.getaddrinfo(endpoint,None,socket.AF_UNSPEC) if r[0] == socket.AF_INET])
     with (network_state/'agent.lock').open('a') as lock:
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         keypath = network_state/'lease.key'
@@ -308,12 +377,18 @@ def worker(root, network_state, axis, endpoint):
                         for src,dst,proto,port in db.execute('SELECT * FROM sc_grants'):
                             if src in by_id and dst in by_id and proto in ('tcp', 'udp') and by_id[src]['owner']==by_id[dst]['owner']:
                                 rules.append((str(ipaddress.IPv4Interface(by_id[src]['address']).ip),str(ipaddress.IPv4Interface(by_id[dst]['address']).ip),proto,port))
+                        from sc_subnet import compile_entries
+                        subnet_entries = compile_entries(db, by_id)
                         for r in db.execute('SELECT * FROM sc_devices WHERE legacy_role IS NULL AND revoked=0'):
                             retired = r['id'] not in by_id
                             own = str(ipaddress.IPv4Interface(r['address']).ip)
                             cfg = dict(mode='direct',recipient=r['fingerprint'],issued=now,expires=now+TTL,signer=public_text(key),
                                        members='' if retired else bundle_data[0],admin=bundle_data[1],
                                        rules=[x for x in rules if own in x[:2]],retired=retired)
+                            previous = db.execute('SELECT version FROM sc_configs WHERE device=?',(r['id'],)).fetchone()
+                            cfg['config_version'] = previous[0]+1 if previous else 1
+                            cfg['policy_version'] = desired
+                            cfg['subnets'] = [] if retired else [e for e in subnet_entries if own in (e['consumer'], e['gateway'])]
                             cfg['signature'] = base64.b64encode(key.sign(message('direct-lease',cfg))).decode()
                             db.execute('INSERT INTO sc_configs VALUES(?,1,?) ON CONFLICT(device) DO UPDATE SET config=excluded.config,version=sc_configs.version+1',(r['id'],json.dumps(cfg)))
                         if desired != compiled_policy:

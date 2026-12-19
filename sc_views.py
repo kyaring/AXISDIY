@@ -113,3 +113,23 @@ def admin(db, users, devices, form):
     inputs = select('src','源设备')+select('dst','目标设备')+'<label>协议<select name="proto"><option>tcp</option><option>udp</option></select></label><label>目标端口<input required type="number" min="1" max="65535" name="port"></label>'
     body += section('添加授权','<p>选择同一账户的两台设备。</p>'+form('admin/grant',inputs,'添加授权'))
     return body + section('设备撤销',confirmation('撤销设备及其关联授权',form('admin/retire',select('device','设备'),'确认撤销设备')))
+
+
+def subnets(db, owner, form, administrator=False):
+    rows = []
+    for r in db.execute("""SELECT s.*,d.owner FROM sc_subnets s JOIN sc_devices d ON s.device=d.id"""):
+        if not administrator and r['owner'] != owner:
+            continue
+        net = escape(r['prefix'])
+        hidden = f'<input type="hidden" name="prefix" value="{net}">'
+        action = ''
+        if administrator:
+            action = form('admin/subnet-approve',hidden,'批准') + form('admin/subnet-revoke',hidden,'撤销')
+        elif r['approved']:
+            fields = hidden + '<label>消费者设备 ID<input name="consumer" type="number" min="1" required></label><label>协议<select name="proto"><option>tcp</option><option>udp</option></select></label><label>服务端口<input name="port" type="number" min="1" max="65535" required></label>'
+            action = form('subnet-grant',fields,'授权') + form('subnet-revoke',fields,'撤销消费者授权')
+        grants = ', '.join(f"#{g[0]} {g[1]}/{g[2]}" for g in db.execute(
+            'SELECT consumer,proto,port FROM sc_subnet_consumers WHERE prefix=?',(r['prefix'],)))
+        rows.append((net, str(r['device']), escape(r['owner']), '已批准' if r['approved'] else '待批准', escape(grants), action))
+    return section('IPv4 子网', '<p>由出口设备声明，管理员批准后由同属主授权消费者。变更生效以端侧确认为准。</p>' +
+                   table(['网段','出口设备','属主','审批','消费者服务授权','操作'],rows,'暂无子网声明'))

@@ -20,7 +20,7 @@ checks = []
 for role in ('server', 'client'):
     with tempfile.TemporaryDirectory() as work:
         root = Path(work)
-        modules = ['sc_direct', 'sc_lifecycle', 'sc_identity', 'sc_network', 'solo_enroll', 'control', 'node_adapter', 'sc_origin']
+        modules = ['sc_subnet', 'sc_subnet_runtime', 'sc_direct', 'sc_lifecycle', 'sc_identity', 'sc_network', 'solo_enroll', 'control', 'node_adapter', 'sc_origin']
         if role == 'server':
             modules.extend(['sc_web', 'sc_views', 'management'])
             (root/'__main__.py').write_text('from management import main\nmain()\n')

@@ -30,6 +30,8 @@ class Accounts(Registry):
         super().__init__(root)
         with self.transaction() as db:
             schema(db)
+            import sc_subnet
+            sc_subnet.schema(db)
             db.execute("""CREATE TABLE IF NOT EXISTS sc_accounts(
                 owner TEXT PRIMARY KEY REFERENCES sc_users(id), salt BLOB NOT NULL,
                 verifier BLOB NOT NULL, role TEXT NOT NULL)""")
@@ -56,6 +58,8 @@ class Accounts(Registry):
             required.add('card')
         if operation == 'ack':
             required.add('version')
+        if operation == 'subnet':
+            required.add('prefix')
         if set(fields) != required | {'challenge', 'public_key'}:
             raise ValueError
         nonce = fields['challenge']
@@ -79,6 +83,15 @@ class Accounts(Registry):
                                 (fingerprint,)).fetchone()
             if not device or fields['device'] not in (None, device['id']):
                 raise PermissionError
+            if operation == 'subnet':
+                import sc_subnet
+                if db.execute('SELECT mode FROM sc_mode').fetchone()[0] != 'direct':
+                    raise ValueError('subnets require direct mode')
+                protected = list(getattr(self, 'protected_subnets', ()))
+                protected += [r[0] for r in db.execute('SELECT pool FROM sc_networks')]
+                network = str(sc_subnet.prefix(fields['prefix']))
+                sc_subnet.declare(db, device['id'], network, protected)
+                return {'declared': True, 'approved': bool(db.execute('SELECT approved FROM sc_subnets WHERE device=? AND prefix=?', (device['id'], network)).fetchone()[0])}
             if operation == 'logout':
                 if db.execute('INSERT OR IGNORE INTO sc_retired VALUES(?)', (device['id'],)).rowcount:
                     db.execute('DELETE FROM sc_grants WHERE src=? OR dst=?', (device['id'], device['id']))
@@ -189,11 +202,13 @@ class Console(Handler):
                     return self.json_page(200, users)
                 status = [dict(r) for r in db.execute('SELECT d.id,d.owner,d.name,d.address,d.revoked,c.version AS desired,m.applied FROM sc_devices d LEFT JOIN sc_configs c ON c.device=d.id LEFT JOIN sc_material m ON m.device=d.id WHERE legacy_role IS NULL')]
                 body = view.admin(db, users, status, lambda *args: self.form(s,*args))
+                body += view.subnets(db, owner, lambda *args: self.form(s,*args), administrator=True)
                 return self.page(200, '<output role="status">'+s.pop('feedback','')+'</output>'+body)
             if self.path == '/devices':
                 devices = self.server.store.devices(db, owner)
                 body = '<h1>我的设备</h1><output role="status">'+s.pop('feedback','')+'</output>'
                 body += view.section('设备列表',view.device_list(devices))
+                body += view.subnets(db, owner, lambda *args: self.form(s,*args))
                 body += view.section('添加设备','<p>一次性入网 token 有效期为 5 分钟。</p>'+self.form(s, 'tokens', '', '领取入网 token'))
                 pending = []
                 for row in db.execute('SELECT id FROM sc_tokens WHERE owner=? AND expires>? AND consumed IS NULL AND withdrawn IS NULL', (owner, int(time.time()))):
@@ -214,7 +229,7 @@ class Console(Handler):
                 raise ValueError
             body = self.rfile.read(size).decode()
             store = self.server.store
-            if self.path in ('/api/challenge','/api/enroll','/api/sync','/api/material','/api/ack','/api/logout'):
+            if self.path in ('/api/challenge','/api/enroll','/api/sync','/api/material','/api/ack','/api/logout','/api/subnet'):
                 fields = json.loads(body)
                 if self.headers.get_content_type() != 'application/json' or not isinstance(fields,dict):
                     raise ValueError
@@ -254,7 +269,16 @@ class Console(Handler):
                     ('Set-Cookie','__Host-axis=; Max-Age=0; Path=/; Secure; HttpOnly; SameSite=Strict')])
             owner = s['user']
             with store.transaction() as db:
-                if self.path in ('/admin/grant','/admin/revoke','/admin/retire'):
+                if self.path in ('/admin/subnet-approve','/admin/subnet-revoke'):
+                    import sc_subnet
+                    administrator = db.execute('SELECT role FROM sc_accounts WHERE owner=?',(owner,)).fetchone()[0] == 'admin'
+                    action = sc_subnet.approve if self.path.endswith('approve') else sc_subnet.revoke
+                    action(db, fields['prefix'], administrator=administrator)
+                elif self.path in ('/subnet-grant','/subnet-revoke'):
+                    import sc_subnet
+                    action = sc_subnet.grant if self.path == '/subnet-grant' else sc_subnet.ungrant
+                    action(db, int(fields['consumer']), fields['prefix'], fields['proto'], int(fields['port']), owner=owner)
+                elif self.path in ('/admin/grant','/admin/revoke','/admin/retire'):
                     if db.execute('SELECT role FROM sc_accounts WHERE owner=?',(owner,)).fetchone()[0] != 'admin':
                         raise PermissionError
                     if self.path == '/admin/retire':
@@ -283,7 +307,7 @@ class Console(Handler):
                     '<button data-copy="token">复制 token</button>')+view.section('连接设备',
                     f'<label>在设备上运行以下命令，然后按提示输入 token<input id="command" readonly size="72" value="{escape(self.server.join_command)}"></label>'
                     '<button data-copy="command">复制启动命令</button>')+'<output role="status"></output><a href="/devices">返回设备列表</a>')
-            s['feedback'] = {'/withdraw':'token 已撤回','/admin/grant':'已提交授权','/admin/revoke':'已撤销授权','/admin/retire':'已提交设备撤销'}[self.path]
+            s['feedback'] = {'/admin/subnet-approve':'子网已批准，等待端侧确认','/admin/subnet-revoke':'子网已撤销，等待端侧确认或租约到期','/subnet-grant':'子网授权已提交','/subnet-revoke':'子网授权已撤销','/withdraw':'token 已撤回','/admin/grant':'已提交授权','/admin/revoke':'已撤销授权','/admin/retire':'已提交设备撤销'}[self.path]
             self.page(303, '', [('Location','/admin' if self.path.startswith('/admin/') else '/devices')])
         except PermissionError:
             self.page(403, '权限不足或凭据失效')
@@ -302,6 +326,11 @@ def serve(args):
         from sc_origin import SERVER, origin
         address = args.public_origin or SERVER or origin(f'https://{args.bind}:{server.server_port}')
         server.join_command = 'axis-client up' + (' --mode direct' if args.mode == 'direct' else '') + ('' if SERVER == address else ' --server '+address) + ' --token'
+        import socket
+        from urllib.parse import urlsplit
+        store.protected_subnets = [r[4][0]+'/32' for r in socket.getaddrinfo(urlsplit(address).hostname, None, socket.AF_UNSPEC) if r[0] == socket.AF_INET]
+        with store.transaction() as db:
+            db.executemany('INSERT OR IGNORE INTO sc_subnet_protected VALUES(?)',[(n,) for n in store.protected_subnets])
         server.sessions = {}
         server.store = store
         server.context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)

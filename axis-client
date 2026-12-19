@@ -93,10 +93,21 @@ def up(opt, command_lock):
         raise ValueError('peer TCP options require direct mode')
     engine = None
     material_registered = False
+    declared = set()
+    subnetpath = root/'subnets.json'
+    requested_subnets = json.loads(subnetpath.read_text()) if subnetpath.exists() else []
+    if opt.subnet:
+        from sc_subnet import prefix
+        requested_subnets = sorted(set(requested_subnets) | {str(prefix(n)) for n in opt.subnet})
+        if opt.mode != 'direct':
+            raise ValueError('subnets require direct mode')
+        save(subnetpath,json.dumps(requested_subnets).encode())
     delay = 1
     try:
         while not stopped(root):
             try:
+                if engine and getattr(engine,'deadline',0) and time.monotonic() >= engine.deadline:
+                    engine.stop()
                 device = previous.get('device',{}).get('id')
                 try:
                     result = prove('sync',device=device)
@@ -113,13 +124,20 @@ def up(opt, command_lock):
                     if opt.mode == 'direct':
                         from sc_direct import Client
                         engine = Client(root/'network', opt.axis, result['device']['address'],result['device']['fingerprint'],result.get('material_card'))
+                        engine.protected = sorted({r[4][0] for r in socket.getaddrinfo(uri.hostname,None,socket.AF_UNSPEC) if r[0] == socket.AF_INET})
                     else:
                         from sc_network import Engine
                         engine = Engine(root/'network', opt.axis)
                 if engine and not material_registered and not result['device']['revoked']:
                     result = prove('material', device=result['device']['id'], card=engine.card)
                     material_registered = True
+                for net in requested_subnets:
+                    if net not in declared:
+                        prove('subnet',device=result['device']['id'],prefix=net)
+                        declared.add(net)
                 version = result['version']
+                if result['config'] and opt.mode == 'direct' and result['config'].get('config_version') != version:
+                    raise ValueError('signed configuration version mismatch')
                 if type(version) is not int or version < previous.get('version',0):
                     raise ValueError('configuration version rollback')
                 if previous.get('version') == version and previous['config'] != result['config']:
@@ -131,6 +149,11 @@ def up(opt, command_lock):
                 if engine:
                     if opt.once and (result['config'].get('peers') or opt.mode == 'direct'):
                         raise ValueError('active AXIS links require continuous synchronization')
+                    if opt.mode == 'direct':
+                        engine.protected = sorted({r[4][0] for r in socket.getaddrinfo(uri.hostname,None,socket.AF_UNSPEC) if r[0] == socket.AF_INET})
+                        candidate_file = os.environ.get('AXIS_PEER_TCP_FILE')
+                        if candidate_file:
+                            engine.protected += [line.split()[1] for line in Path(candidate_file).read_text().splitlines()]
                     engine.apply(result['config'])
                     if version:
                         prove('ack',device=result['device']['id'],version=version)
@@ -223,6 +246,7 @@ if __name__ == '__main__':
     parser.add_argument('--peer-tcp-port', type=int, help='explicit IPv4 TCP listener port (persisted)')
     parser.add_argument('--peer-tcp-file', type=Path, help='explicit IPv4 candidate file (persisted absolute path; restart to reload)')
     parser.add_argument('--peer-tcp-disable', action='store_true', help='clear persisted peer TCP configuration')
+    parser.add_argument('--subnet', action='append', help='declare an IPv4 LAN prefix (repeatable, persisted; requires administrator approval)')
     parser.add_argument('--ca')
     parser.add_argument('--name',default=socket.gethostname())
     parser.add_argument('--token',nargs='?',const='-')
