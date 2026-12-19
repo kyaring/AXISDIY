@@ -84,6 +84,24 @@ class ACLTests(unittest.TestCase):
                 acl([('10.78.0.1','10.78.0.2','icmp',443)], 60)
         run.assert_not_called()
 
+    def test_automatic_requires_explicit_consent(self):
+        import os
+        from sc_direct import configure_tcp
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {}, clear=True):
+            root = Path(directory)
+            with self.assertRaisesRegex(ValueError, 'experimental'):
+                configure_tcp(root, 42422)
+            self.assertFalse((root/'peer-tcp.json').exists())
+            cfg = configure_tcp(root, 42422, automatic=True)
+            self.assertTrue(cfg['automatic'])
+            self.assertEqual(configure_tcp(root), cfg)
+            self.assertEqual(os.environ['AXIS_PEER_TCP_AUTO'], '1')
+            configure_tcp(root, disable=True)
+            self.assertNotIn('AXIS_PEER_TCP_AUTO', os.environ)
+            (root/'peer-tcp.json').write_text('{"port":42422}')
+            with self.assertRaisesRegex(ValueError, 'experimental'):
+                configure_tcp(root)
+
     def test_explicit_candidate_persistence_disable_and_validation(self):
         import os
         from sc_direct import configure_tcp

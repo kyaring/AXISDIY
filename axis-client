@@ -99,8 +99,8 @@ def up(opt, command_lock):
 
     if opt.mode == 'direct':
         from sc_direct import configure_tcp
-        tcp_cfg = configure_tcp(root, opt.peer_tcp_port, opt.peer_tcp_file, opt.peer_tcp_disable)
-    elif opt.peer_tcp_port is not None or opt.peer_tcp_file or opt.peer_tcp_disable:
+        tcp_cfg = configure_tcp(root, opt.peer_tcp_port, opt.peer_tcp_file, opt.peer_tcp_disable, opt.peer_tcp_auto)
+    elif opt.peer_tcp_port is not None or opt.peer_tcp_file or opt.peer_tcp_disable or opt.peer_tcp_auto:
         raise ValueError('peer TCP options require direct mode')
     engine = None
     material_registered = False
@@ -143,7 +143,7 @@ def up(opt, command_lock):
                 if engine and not material_registered and not result['device']['revoked']:
                     result = prove('material', device=result['device']['id'], card=engine.card)
                     material_registered = True
-                if opt.mode == 'direct' and tcp_cfg.get('port') and not tcp_cfg.get('file') and not result['device']['revoked'] and time.monotonic() >= next_observe:
+                if opt.mode == 'direct' and tcp_cfg.get('automatic') is True and not result['device']['revoked'] and time.monotonic() >= next_observe:
                     next_observe = time.monotonic() + 10
                     try:
                         prove('tcp-observe', device=result['device']['id'])
@@ -261,8 +261,9 @@ if __name__ == '__main__':
     parser.add_argument('--state',type=Path,default=Path.home()/'.local/state/axis-client')
     parser.add_argument('--axis')
     parser.add_argument('--mode',choices=['legacy','direct'],default='legacy')
-    parser.add_argument('--peer-tcp-port', type=int, help='IPv4 TCP data port; automatic discovery without --peer-tcp-file (persisted)')
+    parser.add_argument('--peer-tcp-port', type=int, help='IPv4 TCP data port; requires --peer-tcp-file or explicit --peer-tcp-auto')
     parser.add_argument('--peer-tcp-file', type=Path, help='explicit IPv4 candidate file (persisted absolute path; restart to reload)')
+    parser.add_argument('--peer-tcp-auto', action='store_true', help='explicitly enable experimental automatic IPv4 TCP punching (persisted)')
     parser.add_argument('--peer-tcp-disable', action='store_true', help='clear persisted peer TCP configuration')
     parser.add_argument('--subnet', action='append', help='declare an IPv4 LAN prefix (repeatable, persisted; requires administrator approval)')
     parser.add_argument('--ca')

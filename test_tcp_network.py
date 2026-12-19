@@ -26,6 +26,10 @@ def until(check):
 def exercise(axis,tmp,launch,run):
     use_tcp = os.environ.get('SC_TEST_OUTER_UDP') != '1'
     automatic = use_tcp and os.environ.get('SC_TEST_TCP_AUTO') == '1'
+    timings = {}
+    if automatic:
+        from tcp_acceptance import monitor
+        monitor(launch, tmp, ('home','mobile'), 42422)
     candidates = tmp/'tcp-candidates'
     candidates.write_text('')
     # Isolated NATs; only explicit mode installs DNAT below.
@@ -74,7 +78,7 @@ def exercise(axis,tmp,launch,run):
         tokenfile = tmp/(node+'.token')
         tokenfile.write_text(token)
         processes[node] = launch(node,*mount,'env','PATH='+str(shim)+':'+os.environ['PATH'],'SC_NFT_FAIL='+str(tmp/(node+'.nft-fail')),'sh','-c','exec "$@" < "$0"',tokenfile,*py,client,
-                                'up','--mode','direct',*(['--peer-tcp-port','42422',*([] if automatic else ['--peer-tcp-file',candidates])] if use_tcp else []),'--server',url,'--token','--state',tmp/node,
+                                'up','--mode','direct',*(['--peer-tcp-port','42422',*(['--peer-tcp-auto'] if automatic else ['--peer-tcp-file',candidates])] if use_tcp else []),'--server',url,'--token','--state',tmp/node,
                                 '--ca',cert,'--axis',axis,'--interval','1','--name',node)
         until(lambda: db.execute('SELECT 1 FROM sc_devices JOIN sc_material ON device=id WHERE name=?',(node,)).fetchone())
         ids[node], address = db.execute('SELECT id,address FROM sc_devices WHERE name=?',(node,)).fetchone()
@@ -121,7 +125,9 @@ while True:
     def probe(port=9000):
         code = f"import socket; s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.settimeout(1); s.sendto(b'direct-proof'*100,({addresses['home']!r},{port})); assert s.recv(2048)==b'direct-proof'*100"
         return sp.run(['ip','netns','exec','mobile',*py,'-c',code],stdout=sp.DEVNULL,stderr=sp.DEVNULL).returncode == 0
+    start = time.monotonic()
     until(probe)
+    timings['first_business_seconds'] = time.monotonic()-start
     assert not probe(9001)
     until(https.allowed)
     first, second = https.request(), https.request()
@@ -163,9 +169,14 @@ while True:
         print('Transient control database writer did not terminate lease worker',flush=True)
     run('ip','link','set','eth0','down',ns='mobile')
     assert not probe()
+    start = time.monotonic()
     run('ip','link','set','eth0','up',ns='mobile')
     run('ip','route','replace','default','via','10.8.2.1',ns='mobile')
     until(probe)
+    timings['network_restore_seconds'] = time.monotonic()-start
+    (tmp/'recovery-times.json').write_text(json.dumps(timings,indent=2))
+    if automatic:
+        assert timings['network_restore_seconds'] <= 9, timings
     print('Network outage and re-punch passed',flush=True)
     run('nft','-f','-',ns='mobile',data='table inet cut_peer { chain output { type filter hook output priority -40; policy accept; ip daddr 192.0.2.2 drop; }; }')
     assert not probe()
@@ -232,4 +243,7 @@ while True:
         run(*py,client,'down','--state',tmp/node,ns=node)
         processes[node].wait(15)
         assert 'axis' not in run('ip','-br','link',ns=node)
+    if automatic:
+        from tcp_acceptance import verify
+        verify(tmp, ('home','mobile'))
     print('DIRECT lifecycle cleanup passed',flush=True)

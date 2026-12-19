@@ -24,16 +24,17 @@ class LeaseExpired(ValueError):
     """A valid but expired lease requires renewal before acknowledging it."""
 
 
-def configure_tcp(root, port=None, candidate_file=None, disable=False):
+def configure_tcp(root, port=None, candidate_file=None, disable=False, automatic=False):
     """Persist explicit operator configuration; never derive TCP from UDP mappings."""
     os.environ.pop('AXIS_PEER_TCP_AUTO_FILE', None)
     path = Path(root)/'peer-tcp.json'
     cfg = json.loads(path.read_text()) if path.exists() else {}
     if disable:
-        if port is not None or candidate_file is not None:
+        if port is not None or candidate_file is not None or automatic:
             raise ValueError('disable cannot be combined with peer TCP settings')
         cfg = {}
     else:
+        automatic = automatic or cfg.get('automatic') is True
         port = port if port is not None else os.environ.get('AXIS_PEER_TCP_PORT', cfg.get('port'))
         candidate_file = candidate_file if candidate_file is not None else os.environ.get('AXIS_PEER_TCP_FILE', cfg.get('file'))
         cfg = {}
@@ -55,6 +56,16 @@ def configure_tcp(root, port=None, candidate_file=None, disable=False):
                     raise ValueError('invalid or duplicate peer TCP candidate')
                 seen.add(overlay)
             cfg['file'] = str(candidate_file)
+    if not disable:
+        if automatic:
+            if not cfg.get('port') or cfg.get('file'):
+                raise ValueError('--peer-tcp-auto requires a data port and no explicit candidate file')
+            cfg['automatic'] = True
+        elif cfg.get('port') and not cfg.get('file'):
+            raise ValueError('automatic TCP is experimental; opt in with --peer-tcp-auto or supply --peer-tcp-file')
+    os.environ.pop('AXIS_PEER_TCP_AUTO', None)
+    if cfg.get('automatic'):
+        os.environ['AXIS_PEER_TCP_AUTO'] = '1'
     write(path, json.dumps(cfg).encode())
     for name, field in (('AXIS_PEER_TCP_PORT', 'port'), ('AXIS_PEER_TCP_FILE', 'file')):
         os.environ.pop(name, None)
@@ -72,7 +83,7 @@ def client_status(root):
     tcp = json.loads(tcp.read_text()) if tcp.exists() else {}
     return dict(mode=cfg.get('mode', 'unknown'), stopped=(root/'stopped').exists(),
                 configured_transport=('explicit-tcp-with-udp-fallback' if tcp.get('file') else 'automatic-tcp-with-udp-fallback') if tcp else 'udp',
-                peer_tcp=tcp, automatic_tcp_hole_punching=bool(tcp.get('port') and not tcp.get('file')),
+                peer_tcp=tcp, automatic_tcp_hole_punching=tcp.get('automatic') is True,
                 live_path='unknown; inspect network/mesh.log and packet capture',
                 lease_expires=cfg.get('expires'),
                 lease_current=bool(cfg.get('expires', 0) > time.time()),
@@ -117,7 +128,7 @@ class Mesh:
             raise ValueError('requires the pinned direct-only Mesh build')
         if os.environ.get('AXIS_PEER_TCP_PORT') or os.environ.get('AXIS_PEER_TCP_FILE'):
             capability = sp.check_output([self.axis, '--peer-tcp-version'],timeout=5).decode().strip()
-            if capability != 'axis-peer-tcp-v2':
+            if capability != 'axis-peer-tcp-v3':
                 raise ValueError('requires the peer TCP capable direct-only Mesh build')
         self.proc = None
         self.state = None
@@ -251,7 +262,7 @@ class Client(Mesh):
             return
         if not pinned.exists():
             write(pinned,signer.encode())
-        if os.environ.get('AXIS_PEER_TCP_PORT') and not os.environ.get('AXIS_PEER_TCP_FILE'):
+        if os.environ.get('AXIS_PEER_TCP_AUTO') == '1':
             candidates = self.root/'tcp-auto.candidates'
             rows = []
             for overlay, outer, port, expires in cfg.get('tcp_candidates', []):

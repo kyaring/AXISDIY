@@ -14,13 +14,13 @@ static int64_t peer_retry[LIMIT];
 
 static Stream *peer_stream(int i) {
     for (int j = 1; j < slots; j++)
-        if (streams[j].active && !streams[j].fail && streams[j].peer == i)
+        if (streams[j].active && streams[j].peer == i)
             return streams + j;
     return NULL;
 }
 int peer_send(int i, const void *b, size_t n) {
     Stream *s = peer_stream(i);
-    if (!s || !s->ready)
+    if (!s || s->fail || !s->ready)
         return 0;
     queue(s, 'D', b, n);
     return !s->fail;
@@ -31,6 +31,7 @@ static void peer_attach(Stream *s, int fd, Addr *addr, int expected) {
     s->fd = fd;
     s->address = *addr;
     s->purpose = 1;
+    s->automatic = peer_auto;
     s->peer = expected;
     s->active = 1;
     s->deadline = now + (peer_auto ? 3000 : 5000);
@@ -140,30 +141,36 @@ static void peer_tick(void) {
     }
     for (int i = peer_auto ? 0 : local_id + 1; i < network->count; i++) {
         if (i == local_id) continue;
-        if (!peer_candidates[i].sa.sa_family || peer_stream(i) || now < peer_retry[i])
+        if (!peer_candidates[i].sa.sa_family || peer_stream(i) || now < peer_retry[i] || now < peer_closing_until[i])
             continue;
         peer_retry[i] = now + 2000;
         for (int j = 1; j < slots; j++) {
             if (streams[j].active)
                 continue;
             int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-            if (fd < 0)
+            if (fd < 0) {
+                peer_error(i, "socket", errno);
                 break;
+            }
             if (peer_auto) {
+                if (!peer_socket_options(fd, i)) { close(fd); break; }
                 int one = 1;
                 Addr source = {0};
                 source.v4.sin_family = AF_INET;
                 source.v4.sin_port = htons(peer_port);
                 if (setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one) ||
                     bind(fd, &source.sa, sizeof(struct sockaddr_in))) {
+                    peer_error(i, "bind", errno);
                     close(fd);
                     break;
                 }
             }
             if (!connect(fd, &peer_candidates[i].sa, sizeof(struct sockaddr_in)) || errno == EINPROGRESS)
                 peer_attach(streams + j, fd, peer_candidates + i, i);
-            else
+            else {
+                peer_error(i, "connect", errno);
                 close(fd);
+            }
             break;
         }
     }

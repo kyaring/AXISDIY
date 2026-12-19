@@ -1,0 +1,50 @@
+#!/usr/bin/env python3
+"""Export a committed source snapshot and run one isolated functional acceptance."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess as sp
+
+p=argparse.ArgumentParser()
+p.add_argument('commit')
+p.add_argument('engine',type=Path)
+p.add_argument('evidence',type=Path)
+p.add_argument('--kind',choices=['auto','explicit','udp','subnet-auto','subnet-tcp','subnet-udp'],required=True)
+a=p.parse_args()
+for command in ('git','tar','unshare','ip','nft','openssl','curl','tcpdump','ss'):
+    if shutil.which(command) is None:
+        p.error('missing required tool: '+command)
+engine=a.engine.resolve(strict=True)
+if sp.check_output([str(engine),'--peer-tcp-version'],text=True).strip()!='axis-peer-tcp-v3':
+    p.error('requires axis-peer-tcp-v3; do not use a v1/v2 engine')
+sp.run(['unshare','-Urnm','true'],check=True)
+repo=Path(__file__).resolve().parent
+commit=sp.check_output(['git','-C',str(repo),'rev-parse',a.commit+'^{commit}'],text=True).strip()
+root=a.evidence.resolve()
+root.mkdir(mode=0o700,parents=True,exist_ok=False)
+source=root/'source';source.mkdir()
+with (root/'source.tar').open('wb') as f:
+    sp.run(['git','-C',str(repo),'archive',commit],stdout=f,check=True)
+sp.run(['tar','-xf',str(root/'source.tar'),'-C',str(source)],check=True)
+env=os.environ.copy()
+for name in ('SC_TEST_TCP','SC_TEST_TCP_AUTO','SC_TEST_OUTER_UDP','SC_TEST_DIRECT','SC_SUBNET_TCP','SC_SUBNET_AUTO'):
+    env.pop(name,None)
+if a.kind.startswith('subnet'):
+    script='test_subnet_network.py'
+    if a.kind!='subnet-udp':env['SC_SUBNET_TCP']='1'
+    if a.kind=='subnet-auto':env['SC_SUBNET_AUTO']='1'
+else:
+    script='test_direct_lab.py'
+    env['SC_TEST_TCP']='1'
+    if a.kind=='auto':env['SC_TEST_TCP_AUTO']='1'
+    if a.kind=='udp':env['SC_TEST_OUTER_UDP']='1'
+metadata=dict(commit=commit,engine=str(engine),engine_sha256=hashlib.sha256(engine.read_bytes()).hexdigest(),kind=a.kind,uid=os.getuid())
+(root/'manifest.json').write_text(json.dumps(metadata,indent=2))
+with (root/'test.log').open('wb') as log:
+    result=sp.run(['unshare','-Urnm','python3','-B',script,str(engine),str(root/'lab')],cwd=source,env=env,stdout=log,stderr=sp.STDOUT)
+(root/'exit').write_text(str(result.returncode)+'\n')
+print(json.dumps(dict(metadata,exit=result.returncode)))
+raise SystemExit(result.returncode)

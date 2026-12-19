@@ -29,7 +29,11 @@ def exercise(axis,tmp,launch,run):
     for i in (1,2):
         run('nft','-f','-',ns=f'nat{i}',data='add chain ip edge input { type filter hook input priority 0; policy drop; }\n')
     tcp_mode = os.environ.get('SC_SUBNET_TCP') == '1'
-    if tcp_mode:
+    automatic = tcp_mode and os.environ.get('SC_SUBNET_AUTO') == '1'
+    if automatic:
+        from tcp_acceptance import monitor
+        monitor(launch, tmp, ('home','mobile'), 42050)
+    if tcp_mode and not automatic:
         for i in (1,2):
             run('nft','-f','-',ns=f'nat{i}',data=f'add chain ip edge pre {{ type nat hook prerouting priority dstnat; }}\nadd rule ip edge pre ip saddr 192.0.2.{3 if i==1 else 2} tcp dport 42050 dnat to 10.8.{i}.2:42050\nadd rule ip edge forward ip daddr 10.8.{i}.2 tcp dport 42050 accept\n')
     run('ip','netns','add','lan')
@@ -77,7 +81,7 @@ def exercise(axis,tmp,launch,run):
         if tcp_mode and node in ('home','mobile'):
             candidates = tmp/(node+'-tcp.txt')
             candidates.write_text('10.78.0.1 192.0.2.2 42050\n10.78.0.2 192.0.2.3 42050\n')
-            args += ['--peer-tcp-port','42050','--peer-tcp-file',str(candidates)]
+            args += ['--peer-tcp-port','42050',*(['--peer-tcp-auto'] if automatic else ['--peer-tcp-file',str(candidates)])]
         if token:
             tokenfile=tmp/(node+'.token')
             tokenfile.write_text(token)
@@ -210,7 +214,10 @@ while True:
         run(*py,client,'down','--state',tmp/node,ns=node)
         assert processes[node].wait(15) == 0
         assert 'axsn' not in run('ip','-br','link',ns=node)
-    (tmp/'acceptance.json').write_text(json.dumps(dict(result='passed',transport='explicit-peer-tcp' if tcp_mode else 'peer-udp',source_preserved=addresses['mobile'],tests=[
+    if automatic:
+        from tcp_acceptance import verify
+        verify(tmp, ('home','mobile'))
+    (tmp/'acceptance.json').write_text(json.dumps(dict(result='passed',transport=('automatic-peer-tcp' if automatic else 'explicit-peer-tcp') if tcp_mode else 'peer-udp',source_preserved=addresses['mobile'],tests=[
         'pending-no-route','approved-https-return','unauthorized-device-port','revoke-existing-flow',
         'route-cleanup','endpoint-confirmation','udp-round-trip','restart-idempotence','offline-recovery','kernel-expiry','no-coordinator-forward']),indent=2))
     db.close()
