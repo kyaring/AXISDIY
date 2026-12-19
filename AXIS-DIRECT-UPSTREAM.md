@@ -46,6 +46,6 @@ axis-client up --mode direct --server https://S_IP:8443 --axis /path/axis-mesh -
 
 S 的 endpoint 是自身 IPv4/IPv6 地址，官方 hub 固定 TCP/UDP 42421。C 无需公网 endpoint 或端口转发。axis-mesh 和 axis-tun 符号链接须放一起。S/C 各自在独立网络/挂载 namespace 使用 /run/axis。旧模式仍是默认 legacy；已注册状态禁止直接切换模式。
 
-边界：当前仅 UDP 授权；WAN Mesh 上游限17成员，少于2成员不启动。签名 roster 中成员地址与公开密钥对成员可见，同一部署不提供 roster 元数据的租户隔离；跨用户数据授权仍默认拒绝。测试使用真实 Linux namespace、动态 masquerade、禁止未映射 WAN INPUT 的两台独立 NAT，没有 DNAT/静态端口转发。默认无 INPUT 丢弃的早期测试出现端口映射冲突；不承诺对称 NAT 或所有防火墙均可打洞。失败必须保持无中继。
+卡8历史边界：当时仅 UDP 授权；WAN Mesh 上游限17成员，少于2成员不启动。签名 roster 中成员地址与公开密钥对成员可见，同一部署不提供 roster 元数据的租户隔离；跨用户数据授权仍默认拒绝。测试使用真实 Linux namespace、动态 masquerade、禁止未映射 WAN INPUT 的两台独立 NAT，没有 DNAT/静态端口转发。默认无 INPUT 丢弃的早期测试出现端口映射冲突；不承诺对称 NAT 或所有防火墙均可打洞。失败必须保持无中继。
 
-卡9已增加独立认证 peer TCP 路径，配置、限制及隔离证据见 [卡9](sc-tasks/9.md)。构建须同时保留 axis_peer_tcp.py 和 axis_peer_tcp.inc；增加 transport.h 原始哈希校验。以上二进制哈希为卡8历史产物。当前内层 ACL 仍仅授权 UDP；TCP 外层不改变业务授权范围。
+卡9已增加独立认证 peer TCP 路径，配置、限制及隔离证据见 [卡9](sc-tasks/9.md)。构建须同时保留 axis_peer_tcp.py 和 axis_peer_tcp.inc；增加 transport.h 原始哈希校验。以上二进制哈希为卡8历史产物。卡9补齐 TCP/UDP 内层端口授权、已有流撤销和限时内核阻断；显式候选通过 axis-client 参数持久配置，自动候选及产品 simultaneous-open 未集成。

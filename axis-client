@@ -20,6 +20,7 @@ from urllib.parse import urlsplit
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from sc_identity import signed
+from sc_direct import LeaseExpired
 
 
 def save(path, data):
@@ -85,6 +86,11 @@ def up(opt, command_lock):
     def prove(route, **fields):
         return post(route,signed(key,route,challenge=post('challenge',{})['challenge'],**fields))
 
+    if opt.mode == 'direct':
+        from sc_direct import configure_tcp
+        configure_tcp(root, opt.peer_tcp_port, opt.peer_tcp_file, opt.peer_tcp_disable)
+    elif opt.peer_tcp_port is not None or opt.peer_tcp_file or opt.peer_tcp_disable:
+        raise ValueError('peer TCP options require direct mode')
     engine = None
     material_registered = False
     delay = 1
@@ -106,7 +112,7 @@ def up(opt, command_lock):
                 if opt.axis and engine is None:
                     if opt.mode == 'direct':
                         from sc_direct import Client
-                        engine = Client(root/'network', opt.axis, result['device']['address'],result['device']['fingerprint'])
+                        engine = Client(root/'network', opt.axis, result['device']['address'],result['device']['fingerprint'],result.get('material_card'))
                     else:
                         from sc_network import Engine
                         engine = Engine(root/'network', opt.axis)
@@ -134,7 +140,7 @@ def up(opt, command_lock):
                 pause(root, opt.interval)
             except (PermissionError,ssl.SSLCertVerificationError):
                 raise
-            except (OSError,http.client.HTTPException,subprocess.SubprocessError):
+            except (OSError,http.client.HTTPException,subprocess.SubprocessError,LeaseExpired):
                 if opt.once:
                     raise
                 pause(root, delay)
@@ -207,13 +213,16 @@ if __name__ == '__main__':
         raise SystemExit(0)
     signal.signal(signal.SIGTERM, terminate)
     parser = argparse.ArgumentParser()
-    parser.add_argument('command',choices=['up','down','logout'])
+    parser.add_argument('command',choices=['up','down','logout','status'])
     parser.add_argument('--service', action='store_true', help='respect persisted stop state on service restart')
     parser.add_argument('--server')
     parser.add_argument('--server-file',type=Path,default=Path('/etc/axis-client/server'))
     parser.add_argument('--state',type=Path,default=Path.home()/'.local/state/axis-client')
     parser.add_argument('--axis')
     parser.add_argument('--mode',choices=['legacy','direct'],default='legacy')
+    parser.add_argument('--peer-tcp-port', type=int, help='explicit IPv4 TCP listener port (persisted)')
+    parser.add_argument('--peer-tcp-file', type=Path, help='explicit IPv4 candidate file (persisted absolute path; restart to reload)')
+    parser.add_argument('--peer-tcp-disable', action='store_true', help='clear persisted peer TCP configuration')
     parser.add_argument('--ca')
     parser.add_argument('--name',default=socket.gethostname())
     parser.add_argument('--token',nargs='?',const='-')
@@ -229,6 +238,10 @@ if __name__ == '__main__':
         args.token = getpass.getpass('Token: ') if sys.stdin.isatty() else sys.stdin.readline().strip()
     try:
         from sc_lifecycle import prepare, lock, stop, erase
+        if args.command == 'status':
+            from sc_direct import client_status
+            print(json.dumps(client_status(args.state), ensure_ascii=False))
+            sys.exit(0)
         prepare(args.state)
         with lock(args.state, 'command.lock') as command_lock:
             if args.command == 'up':

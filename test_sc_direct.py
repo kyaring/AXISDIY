@@ -4,7 +4,7 @@ from pathlib import Path
 import tempfile
 import time
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from sc_direct import Client
 from sc_identity import message, public_text
@@ -59,6 +59,46 @@ class LeaseTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.client.apply(self.lease())
         self.client.stop.assert_called_once()
+
+
+class ACLTests(unittest.TestCase):
+    def test_protocol_separation_and_no_established_bypass(self):
+        from sc_direct import acl
+        with patch('sc_direct.sp.run') as run:
+            acl([('10.78.0.1','10.78.0.2','tcp',443),
+                 ('10.78.0.1','10.78.0.2',9000)], 120)
+        rules = run.call_args.kwargs['input']
+        self.assertIn('10.78.0.1 . 10.78.0.2 . tcp . 443 timeout 60s', rules)
+        self.assertIn('10.78.0.1 . 10.78.0.2 . udp . 9000 timeout 60s', rules)
+        for line in rules.splitlines():
+            if 'counter accept' in line:
+                self.assertIn('@grants_v2', line)
+        with patch('sc_direct.sp.run') as run:
+            acl([], 0)
+        self.assertNotIn('counter accept', run.call_args.kwargs['input'])
+
+    def test_invalid_protocol_never_installs(self):
+        from sc_direct import acl
+        with patch('sc_direct.sp.run') as run:
+            with self.assertRaises(ValueError):
+                acl([('10.78.0.1','10.78.0.2','icmp',443)], 60)
+        run.assert_not_called()
+
+    def test_explicit_candidate_persistence_disable_and_validation(self):
+        import os
+        from sc_direct import configure_tcp
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {}, clear=True):
+            root = Path(directory)
+            candidates = root/'candidates'
+            candidates.write_text('10.78.0.1 192.0.2.2 42422\n')
+            configured = configure_tcp(root,42422,candidates)
+            self.assertEqual(configure_tcp(root), configured)
+            self.assertEqual(os.environ['AXIS_PEER_TCP_PORT'],'42422')
+            self.assertEqual(configure_tcp(root,disable=True), {})
+            self.assertNotIn('AXIS_PEER_TCP_PORT',os.environ)
+            candidates.write_text('10.78.0.1 192.0.2.2 42422\n'*2)
+            with self.assertRaises(ValueError):
+                configure_tcp(root,42422,candidates)
 
 
 if __name__ == '__main__':

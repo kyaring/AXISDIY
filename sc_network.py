@@ -28,8 +28,6 @@ def schema(db):
 def change(db, fields, grant):
     src, dst, port = (int(fields[k]) for k in ('src','dst','port'))
     proto = fields['proto']
-    if db.execute('SELECT mode FROM sc_mode WHERE id=1').fetchone()[0] == 'direct' and proto != 'udp':
-        raise ValueError('direct mode currently supports UDP grants only')
     if proto not in ('tcp','udp') or not 1 <= port <= 65535 or src == dst:
         raise ValueError
     owners = [r[0] for r in db.execute('SELECT owner FROM sc_devices WHERE id IN (?,?) AND legacy_role IS NULL AND revoked=0 AND id NOT IN (SELECT device FROM sc_retired)',(src,dst))]

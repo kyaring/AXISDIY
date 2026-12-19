@@ -19,24 +19,85 @@ TTL = 60
 RENEW = 10
 
 
+class LeaseExpired(ValueError):
+    """A valid but expired lease requires renewal before acknowledging it."""
+
+
+def configure_tcp(root, port=None, candidate_file=None, disable=False):
+    """Persist explicit operator configuration; never derive TCP from UDP mappings."""
+    path = Path(root)/'peer-tcp.json'
+    cfg = json.loads(path.read_text()) if path.exists() else {}
+    if disable:
+        if port is not None or candidate_file is not None:
+            raise ValueError('disable cannot be combined with peer TCP settings')
+        cfg = {}
+    else:
+        port = port if port is not None else os.environ.get('AXIS_PEER_TCP_PORT', cfg.get('port'))
+        candidate_file = candidate_file if candidate_file is not None else os.environ.get('AXIS_PEER_TCP_FILE', cfg.get('file'))
+        cfg = {}
+        if port is not None:
+            port = int(port)
+            if not 1 <= port <= 65535:
+                raise ValueError('invalid peer TCP listener port')
+            cfg['port'] = port
+        if candidate_file is not None:
+            candidate_file = Path(candidate_file).resolve(strict=True)
+            seen = set()
+            for line in candidate_file.read_text().splitlines():
+                fields = line.split()
+                if len(fields) != 3:
+                    raise ValueError('candidate requires overlay IPv4, outer IPv4 and port')
+                overlay, outer, target_port = fields
+                overlay, outer = ipaddress.IPv4Address(overlay), ipaddress.IPv4Address(outer)
+                if overlay in seen or outer.is_unspecified or outer.is_multicast or not 1 <= int(target_port) <= 65535:
+                    raise ValueError('invalid or duplicate peer TCP candidate')
+                seen.add(overlay)
+            cfg['file'] = str(candidate_file)
+    write(path, json.dumps(cfg).encode())
+    for name, field in (('AXIS_PEER_TCP_PORT', 'port'), ('AXIS_PEER_TCP_FILE', 'file')):
+        os.environ.pop(name, None)
+        if field in cfg:
+            os.environ[name] = str(cfg[field])
+    return cfg
+
+
+def client_status(root):
+    root = Path(root)
+    binding = root/'binding.json'
+    result = json.loads(binding.read_text()) if binding.exists() else {}
+    cfg = result.get('config') or {}
+    tcp = root/'peer-tcp.json'
+    tcp = json.loads(tcp.read_text()) if tcp.exists() else {}
+    return dict(mode=cfg.get('mode', 'unknown'), stopped=(root/'stopped').exists(),
+                configured_transport='explicit-tcp-with-udp-fallback' if tcp else 'udp',
+                peer_tcp=tcp, automatic_tcp_hole_punching=False,
+                live_path='unknown; inspect network/mesh.log and packet capture',
+                lease_expires=cfg.get('expires'),
+                lease_current=bool(cfg.get('expires', 0) > time.time()),
+                version=result.get('version'))
+
+
 def acl(rules, seconds):
     # Kernel timeouts survive a stalled sync process. No conntrack bypass of lease.
     seconds = max(0, min(TTL, int(seconds)))
     lines = ['add table inet axis_direct', 'flush table inet axis_direct',
-             'add set inet axis_direct grants { type ipv4_addr . ipv4_addr . inet_service; flags timeout; }',
-             'flush set inet axis_direct grants']
+             'add set inet axis_direct grants_v2 { type ipv4_addr . ipv4_addr . inet_proto . inet_service; flags timeout; }',
+             'flush set inet axis_direct grants_v2']
     for chain in ('input', 'output', 'forward'):
         lines.append(f'add chain inet axis_direct {chain} {{ type filter hook {chain} priority -10; policy accept; }}')
     if seconds:
-        for src, dst, port in rules:
+        for rule in rules:
+            # Historical signed leases contain UDP triples.
+            src, dst, proto, port = (*rule[:2], 'udp', rule[2]) if len(rule) == 3 else rule
             src, dst = ipaddress.IPv4Address(src), ipaddress.IPv4Address(dst)
-            if type(port) is not int or not 1 <= port <= 65535:
-                raise ValueError('invalid direct UDP grant')
-            lines.append(f'add element inet axis_direct grants {{ {src} . {dst} . {port} timeout {seconds}s }}')
+            if proto not in ('tcp', 'udp') or type(port) is not int or not 1 <= port <= 65535:
+                raise ValueError('invalid direct grant')
+            lines.append(f'add element inet axis_direct grants_v2 {{ {src} . {dst} . {proto} . {port} timeout {seconds}s }}')
         for chain, direction in (('input','iifname'), ('output','oifname')):
             prefix = f'add rule inet axis_direct {chain} {direction} "axis*"'
-            lines.append(prefix + ' ip saddr . ip daddr . udp dport @grants counter accept')
-            lines.append(prefix + ' ct state established ct direction reply ip daddr . ip saddr . udp sport @grants counter accept')
+            for proto in ('tcp', 'udp'):
+                lines.append(prefix + f' ct direction original ip saddr . ip daddr . meta l4proto . {proto} dport @grants_v2 counter accept')
+                lines.append(prefix + f' ct state established ct direction reply ip daddr . ip saddr . meta l4proto . {proto} sport @grants_v2 counter accept')
     for chain, direction in (('input','iifname'), ('output','oifname'), ('forward','iifname'), ('forward','oifname')):
         lines.append(f'add rule inet axis_direct {chain} {direction} "axis*" counter drop')
     sp.run(['nft','-f','-'], input='\n'.join(lines)+'\n', text=True, check=True, timeout=5)
@@ -89,12 +150,27 @@ class Mesh:
 
 
 class Client(Mesh):
-    def __init__(self, root, axis, address, fingerprint):
+    def __init__(self, root, axis, address, fingerprint, registered_card=None):
         super().__init__(root,axis)
         if any(link['ifname'].startswith('axis') for link in json.loads(sp.check_output(['ip','-j','link']))):
             raise ValueError('direct mode requires an unused dedicated network namespace')
         self.fingerprint = fingerprint
-        self.card = base64.b64encode(self.cli('init',str(ipaddress.IPv4Interface(address).ip))).decode()
+        own = str(ipaddress.IPv4Interface(address).ip)
+        cardpath = self.root/'member.card'
+        if not cardpath.exists():
+            if registered_card:
+                if not (self.root/'node.pq').exists():
+                    raise ValueError('registered Mesh identity missing; re-enrollment required')
+                raw = base64.b64decode(registered_card, validate=True)
+            else:
+                raw = self.cli('init', own)
+            if json.loads(raw)['address'] != own:
+                raise ValueError('member card address mismatch')
+            write(cardpath, raw)
+        raw = cardpath.read_bytes()
+        if json.loads(raw)['address'] != own:
+            raise ValueError('member card address mismatch')
+        self.card = base64.b64encode(raw).decode()
         self.lease_id = None
         self.deadline = 0
         acl([],0)
@@ -128,8 +204,10 @@ class Client(Mesh):
             raise ValueError('lease recipient mismatch')
         now = time.time()
         remaining = cfg['expires'] - now
-        if not 0 < remaining <= TTL or cfg['expires'] - cfg['issued'] != TTL:
-            raise ValueError('expired or invalid direct lease')
+        if remaining <= 0:
+            raise LeaseExpired('direct lease expired; awaiting renewal')
+        if remaining > TTL or cfg['expires'] - cfg['issued'] != TTL:
+            raise ValueError('invalid direct lease')
         lease_id = hashlib.sha256(message('direct-lease',cfg)).hexdigest()
         if lease_id != self.lease_id:
             self.deadline = time.monotonic() + remaining
@@ -228,8 +306,8 @@ def worker(root, network_state, axis, endpoint):
                         rules = []
                         by_id = {r['id']:r for r in devices}
                         for src,dst,proto,port in db.execute('SELECT * FROM sc_grants'):
-                            if src in by_id and dst in by_id and proto == 'udp' and by_id[src]['owner']==by_id[dst]['owner']:
-                                rules.append((str(ipaddress.IPv4Interface(by_id[src]['address']).ip),str(ipaddress.IPv4Interface(by_id[dst]['address']).ip),port))
+                            if src in by_id and dst in by_id and proto in ('tcp', 'udp') and by_id[src]['owner']==by_id[dst]['owner']:
+                                rules.append((str(ipaddress.IPv4Interface(by_id[src]['address']).ip),str(ipaddress.IPv4Interface(by_id[dst]['address']).ip),proto,port))
                         for r in db.execute('SELECT * FROM sc_devices WHERE legacy_role IS NULL AND revoked=0'):
                             retired = r['id'] not in by_id
                             own = str(ipaddress.IPv4Interface(r['address']).ip)

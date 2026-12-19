@@ -107,11 +107,9 @@ def admin(db, users, devices, form):
     if direct:
         labels = {'pending':'等待端侧确认','confirmed':'端侧已确认','lease_expired':'旧授权租约已到期'}
         receipts = [(names.get(r[0],r[0]),r[1],labels[r[2]]) for r in db.execute('SELECT device,required,status FROM sc_direct_status ORDER BY device')]
-        body += section('直连端侧状态','<p>旧租约到期表示旧授权已阻断，不代表新授权已应用。</p>'+table(['设备','要求版本','确认状态'],receipts,'等待签名配置'))
+        body += section('直连端侧状态','<p>TCP 与 UDP 业务按协议、设备及目标端口授权。旧租约到期表示旧授权已阻断，不代表新授权已应用。外层可使用显式 IPv4 TCP 候选；请在 C 端配置并查看 axis-client status。端侧确认不是 TCP 路径在线证明。自动 TCP 打洞尚未集成。</p>'+table(['设备','要求版本','确认状态'],receipts,'等待签名配置'))
     def select(key,label):
         return f'<label>{label}<select required name="{key}"><option value="">选择设备</option>{"".join(options)}</select></label>'
     inputs = select('src','源设备')+select('dst','目标设备')+'<label>协议<select name="proto"><option>tcp</option><option>udp</option></select></label><label>目标端口<input required type="number" min="1" max="65535" name="port"></label>'
-    if direct:
-        inputs = inputs.replace('<option>tcp</option>','')
     body += section('添加授权','<p>选择同一账户的两台设备。</p>'+form('admin/grant',inputs,'添加授权'))
     return body + section('设备撤销',confirmation('撤销设备及其关联授权',form('admin/retire',select('device','设备'),'确认撤销设备')))

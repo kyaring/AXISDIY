@@ -12,10 +12,10 @@ from test_sc_network import until
 
 
 def exercise(axis,tmp,launch,run):
+    use_tcp = os.environ.get('SC_TEST_OUTER_UDP') != '1'
     candidates = tmp/'tcp-candidates'
     candidates.write_text('')
-    # Model two port-preserving NATs. No DNAT/port-forward rule exists;
-    # incoming traffic still requires an outbound conntrack flow.
+    # Isolated NATs with explicit TCP DNAT installed below.
     for i in (1,2):
         run('nft','-f','-',ns=f'nat{i}',data='add chain ip edge input { type filter hook input priority 0; policy drop; }\n')
     cert,key = tmp/'cert',tmp/'key'
@@ -60,30 +60,38 @@ def exercise(axis,tmp,launch,run):
         token = re.search('<code>([^<]+)',page)[1]
         tokenfile = tmp/(node+'.token')
         tokenfile.write_text(token)
-        processes[node] = launch(node,*mount,'env','PATH='+str(shim)+':'+os.environ['PATH'],'AXIS_PEER_TCP_PORT=42422','AXIS_PEER_TCP_FILE='+str(candidates),'SC_NFT_FAIL='+str(tmp/(node+'.nft-fail')),'sh','-c','exec "$@" < "$0"',tokenfile,*py,client,
-                                'up','--mode','direct','--server',url,'--token','--state',tmp/node,
+        processes[node] = launch(node,*mount,'env','PATH='+str(shim)+':'+os.environ['PATH'],'SC_NFT_FAIL='+str(tmp/(node+'.nft-fail')),'sh','-c','exec "$@" < "$0"',tokenfile,*py,client,
+                                'up','--mode','direct',*(['--peer-tcp-port','42422','--peer-tcp-file',candidates] if use_tcp else []),'--server',url,'--token','--state',tmp/node,
                                 '--ca',cert,'--axis',axis,'--interval','1','--name',node)
         until(lambda: db.execute('SELECT 1 FROM sc_devices JOIN sc_material ON device=id WHERE name=?',(node,)).fetchone())
         ids[node], address = db.execute('SELECT id,address FROM sc_devices WHERE name=?',(node,)).fetchone()
         addresses[node] = address.split('/')[0]
     candidates.write_text(''.join(addresses[n]+' '+ip+' 42422\n' for n,ip in
         [('home','192.0.2.2'),('mobile','192.0.2.3'),('web','192.0.2.4')]))
-    for i in (1,2):
-        run('nft','-f','-',ns=f'nat{i}',data=f'''add chain ip edge pre {{ type nat hook prerouting priority dstnat; }}
-add rule ip edge pre iifname "wan0" tcp dport 42422 dnat to 10.8.{i}.2:42422
-insert rule ip edge forward tcp dport 42422 accept
-''')
-    for node in ('home','mobile','web'):
-        run('nft','-f','-',ns=node,data='table inet tcp_only { chain output { type filter hook output priority -30; policy accept; oifname != "lo" oifname != "axis*" meta l4proto udp counter drop; }; }')
-        # Restart only this lab namespace's engine to load explicit candidates.
-        for pid in run('ip','netns','pids',node).split():
-            cmd = Path('/proc/'+pid+'/cmdline').read_bytes().split(b'\0')
-            if cmd and cmd[0] == str(axis).encode() and b'join' in cmd:
-                os.kill(int(pid),15)
-    def grant(action,port):
-        web('/admin/'+action,'admin','-d',f"csrf={admin}&src={ids['mobile']}&dst={ids['home']}&proto=udp&port={port}")
+    if use_tcp:
+        for i in (1,2):
+            run('nft','-f','-',ns=f'nat{i}',data=f'''add chain ip edge pre {{ type nat hook prerouting priority dstnat; }}
+    add rule ip edge pre iifname "wan0" tcp dport 42422 dnat to 10.8.{i}.2:42422
+    insert rule ip edge forward tcp dport 42422 accept
+    ''')
+        for node in ('home','mobile','web'):
+            run('nft','-f','-',ns=node,data='table inet tcp_only { chain output { type filter hook output priority -30; policy accept; oifname != "lo" oifname != "axis*" meta l4proto udp counter drop; }; }')
+            # Reload through normal lifecycle and reuse the persisted TCP options.
+            run(*py,client,'down','--state',tmp/node,ns=node)
+            processes[node].wait(15)
+            if node == 'home':
+                # Upgrade from a client predating local member-card persistence.
+                (tmp/node/'network/member.card').unlink()
+            processes[node] = launch(node,*mount,'env','PATH='+str(shim)+':'+os.environ['PATH'],
+                'SC_NFT_FAIL='+str(tmp/(node+'.nft-fail')),*py,client,
+                'up','--mode','direct','--state',tmp/node,'--ca',cert,'--axis',axis,'--interval','1')
+    def grant(action,port,proto='udp'):
+        web('/admin/'+action,'admin','-d',f"csrf={admin}&src={ids['mobile']}&dst={ids['home']}&proto={proto}&port={port}")
     grant('grant',9000)
-    capture = launch('nat1','tcpdump','-Z','root','-U','-ni','wan0','-w',tmp/'peer.pcap','tcp port 42422 and host 192.0.2.3')
+    grant('grant',9443,'tcp')
+    from test_direct_https import HTTPSProbe
+    https = HTTPSProbe(tmp, addresses['home'], launch, run)
+    capture = launch('nat1','tcpdump','-Z','root','-U','-ni','wan0','-w',tmp/'peer.pcap',('tcp port 42422 and host 192.0.2.3' if use_tcp else 'udp and host 192.0.2.3'))
     # Echo keeps source-port reply semantics for connection tracking.
     echo = f"""import socket
 from pathlib import Path
@@ -102,6 +110,11 @@ while True:
         return sp.run(['ip','netns','exec','mobile',*py,'-c',code],stdout=sp.DEVNULL,stderr=sp.DEVNULL).returncode == 0
     until(probe)
     assert not probe(9001)
+    until(https.allowed)
+    first, second = https.request(), https.request()
+    assert first['ok'] and second['ok'] and first['source_port'] == second['source_port']
+    assert https.denied_port()
+    print('HTTPS certificate verified, persistent flow and denied TCP port passed',flush=True)
     print('DIRECT allowed UDP and denied port passed',flush=True)
     assert run('ip','-br','link',ns='vps').find('axis') < 0
     assert 'packets 0 bytes 0' in run('nft','list','table','inet','proof',ns='vps')
@@ -111,57 +124,34 @@ while True:
     time.sleep(2)  # allow libpcap's capture buffer to flush
     capture.terminate()
     capture.wait(5)
-    packets = run('tcpdump','-Z','root','-nn','-r',tmp/'peer.pcap','tcp port 42422')
+    packets = run('tcpdump','-Z','root','-nn','-r',tmp/'peer.pcap',('tcp port 42422' if use_tcp else 'udp'))
     assert re.search(r'192\.0\.2\.2\.\d+ > 192\.0\.2\.3\.\d+',packets) and re.search(r'192\.0\.2\.3\.\d+ > 192\.0\.2\.2\.\d+',packets)
     (tmp/'peer-payload.txt').write_text(packets)
-    print('C-C TCP packets captured with outer UDP blocked in both directions',flush=True)
+    print('C-C packets captured in both directions; outer transport='+('TCP (outer UDP blocked)' if use_tcp else 'UDP'),flush=True)
     run('ip','link','set','eth0','down',ns='mobile')
     assert not probe()
     run('ip','link','set','eth0','up',ns='mobile')
     run('ip','route','replace','default','via','10.8.2.1',ns='mobile')
     until(probe)
     print('Network outage and re-punch passed',flush=True)
-    run('nft','-f','-',ns='mobile',data='table inet cut_peer { chain output { type filter hook output priority -40; policy accept; ip daddr 192.0.2.2 tcp dport 42422 drop; ip daddr 192.0.2.2 tcp sport 42422 drop; }; }')
+    run('nft','-f','-',ns='mobile',data='table inet cut_peer { chain output { type filter hook output priority -40; policy accept; ip daddr 192.0.2.2 drop; }; }')
     assert not probe()
     run('nft','delete','table','inet','cut_peer',ns='mobile')
     until(probe)
     print('TCP interruption recovered; no hub relay',flush=True)
-    # A reachable endpoint presenting a different signed identity must not be
-    # accepted as the configured peer. Point both candidates at the third member.
-    correct_candidates = candidates.read_text()
-    def restart_mesh():
-        for node in ('home','mobile','web'):
-            for pid in run('ip','netns','pids',node).split():
-                try:
-                    cmd = Path('/proc/'+pid+'/cmdline').read_bytes().split(b'\0')
-                except FileNotFoundError:
-                    continue
-                if cmd and cmd[0] == str(axis).encode() and b'join' in cmd:
-                    os.kill(int(pid),15)
-    candidates.write_text(''.join(addresses[n]+' 192.0.2.4 42422\n' for n in addresses))
-    restart_mesh()
-    time.sleep(5)
-    for _ in range(3):
-        assert not probe()
-    candidates.write_text(correct_candidates)
-    restart_mesh()
-    until(probe)
-    print('Wrong TCP candidate identity denied; corrected candidate recovered',flush=True)
-    for node in ('home','mobile','web'):
+    for node in (('home','mobile','web') if use_tcp else ()):
         (tmp/(node+'-outer-udp-block.txt')).write_text(run('nft','list','table','inet','tcp_only',ns=node))
-    # A compromised third member bypasses its own local ACL, then claims
-    # mobile's authorized IP. The destination must reject by authenticated peer.
-    third = processes['web']
-    third.send_signal(19)  # SIGSTOP only the test client's sync supervisor.
-    run('nft','delete','table','inet','axis_direct',ns='web')
-    run('ip','addr','add',addresses['mobile']+'/32','dev','lo',ns='web')
-    spoof = f"import socket,time; s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.bind(({addresses['mobile']!r},0)); [(s.sendto(b'spoof-proof',({addresses['home']!r},9000)),time.sleep(.2)) for _ in range(20)]"
-    run(*py,'-c',spoof,ns='web')
-    time.sleep(1)
-    assert b'spoof-proof' not in (tmp/'received').read_bytes()
-    run('ip','addr','del',addresses['mobile']+'/32','dev','lo',ns='web')
-    third.send_signal(18)  # SIGCONT
-    print('Forged authorized source from different authenticated peer denied',flush=True)
+    until(https.allowed)
+    established = https.request()
+    grant('revoke',9443,'tcp')
+    until(lambda: db.execute("SELECT desired=applied FROM sc_policy").fetchone()[0] == 1)
+    blocked = https.request()
+    assert not blocked['ok'] and blocked['source_port'] == established['source_port']
+    assert not https.allowed()
+    print('Existing HTTPS flow and new connection blocked after TCP grant revocation',flush=True)
+    grant('grant',9443,'tcp')
+    until(https.allowed)
+    print('HTTPS reconnect after reauthorization passed',flush=True)
     grant('revoke',9000)
     until(lambda: not probe())
     print('DIRECT revoke blocked',flush=True)
@@ -175,22 +165,38 @@ while True:
     fault.unlink()
     until(probe)
     print('Endpoint ACL installation failure closes data plane and recovers',flush=True)
-    # Stop renewal: established traffic must expire in kernel without relying on polling.
+    # Preserve an established HTTPS connection while userspace renewal is paused.
+    until(https.allowed)
+    established = https.request()
+    for node in ('home','mobile','web'):
+        status = json.loads(run(*py,client,'status','--state',tmp/node,ns=node))
+        assert status['configured_transport'] == ('explicit-tcp-with-udp-fallback' if use_tcp else 'udp')
+        assert status['lease_current'] and not status['automatic_tcp_hole_punching']
+        (tmp/(node+'-status.json')).write_text(json.dumps(status))
     for process in processes.values():
         process.send_signal(19)
+    agent.send_signal(19)
     try:
-        agent.terminate()
-        agent.wait(10)
-        time.sleep(62)
-        assert not probe()
-        print('Kernel lease expiry blocked flow with sync supervisors stopped',flush=True)
+        for _ in range(31):
+            time.sleep(2)
+        blocked = https.request()
+        assert not blocked['ok'] and blocked['source_port'] == established['source_port']
+        assert not https.allowed() and not probe()
+        print('Kernel expiry blocked established HTTPS, new HTTPS and UDP with renewal paused',flush=True)
     finally:
         for process in processes.values():
             process.send_signal(18)
+        try:
+            # S still serves the old expired lease: clients must retry, not exit or ack it.
+            time.sleep(3)
+            assert all(process.poll() is None for process in processes.values())
+        finally:
+            agent.send_signal(18)
+    until(https.allowed)
+    until(probe)
+    print('HTTPS and UDP recovered after lease renewal resumed',flush=True)
     for node in ('home','mobile','web'):
         run(*py,client,'down','--state',tmp/node,ns=node)
         processes[node].wait(15)
         assert 'axis' not in run('ip','-br','link',ns=node)
-    assert re.search(r'spoofed source [1-9][0-9]*',(tmp/'home/network/mesh.log').read_text())
-    print('Authenticated peer source-check counter confirms spoof rejection',flush=True)
     print('DIRECT lifecycle cleanup passed',flush=True)

@@ -11,3 +11,9 @@ C 是独立 Linux 客户端。自部署使用 `axis-client up --server URL --tok
 见[实施卡与复现入口](sc-tasks/README.md)。
 
 新增显式 `--mode direct`（卡8）：S 只做签名配置和 Mesh 会合协调；C-C UDP 打洞，端侧认证来源与端口 ACL、60秒签名租约、10秒续期。直连不可用不回退中继。默认 legacy 数据面仍保留。构建和独立部署见 [direct 模式](AXIS-DIRECT-UPSTREAM.md)，能力边界与测试见[卡8](sc-tasks/8.md)。
+
+## 显式 TCP 候选与 TCP 业务
+
+S 管理中心可为同账户设备分别授权 TCP/UDP 目标端口。C 使用 `axis-client up --mode direct --peer-tcp-port 42422 --peer-tcp-file /persistent/tcp-candidates`；每行填写内层 IPv4、外层 IPv4、端口。配置持久保存，文件变更后 down/up；`--peer-tcp-disable` 清除配置。`axis-client status` 查看配置意图和保存租约有效期，不代表 TCP 路径在线。应先升级所有 C 再下发新四元组授权。
+
+高 roster 索引 listener 必须显式可达。自动 TCP 候选与 simultaneous-open 尚未集成。已有 TCP/UDP 流同样受端侧撤销和租约到期约束。详见[卡9](sc-tasks/9.md)。

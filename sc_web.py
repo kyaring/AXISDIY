@@ -106,7 +106,9 @@ class Accounts(Registry):
                 db.execute('UPDATE sc_material SET applied=? WHERE device=?',(cfg[0],device['id']))
                 return {'confirmed':True}
             mode = db.execute('SELECT mode FROM sc_mode WHERE id=1').fetchone()[0]
+            material = db.execute('SELECT card FROM sc_material WHERE device=?', (device['id'],)).fetchone()
             return dict(device=dict(device),network_protocol=2 if mode == 'direct' else 1,version=cfg[0] if cfg else 0,
+                        material_card=material[0] if mode == 'direct' and material else None,
                         config=json.loads(cfg[1]) if cfg else {})
 
     def signup(self, owner, password, role='user'):
