@@ -84,6 +84,9 @@ def device_detail(d):
 def admin(db, users, devices, form):
     direct = db.execute('SELECT mode FROM sc_mode WHERE id=1').fetchone()[0] == 'direct'
     body = '<h1>管理中心</h1>'
+    mode = '设备直连' if direct else '服务器转发'
+    explanation = '业务在获授权设备之间直接传输。' if direct else '当前业务经服务端转发；版本升级不会自动切换网络模式。'
+    body += section('当前网络模式', f'<p><strong>{mode}</strong> · {explanation}</p>')
     body += section('账户', table(['用户名','角色'],[(escape(u['owner']), '管理员' if u['role']=='admin' else '用户') for u in users],'暂无账户'))
     retired = {r[0] for r in db.execute('SELECT device FROM sc_retired')}
     options = []
@@ -107,7 +110,7 @@ def admin(db, users, devices, form):
     if direct:
         labels = {'pending':'等待端侧确认','confirmed':'端侧已确认','lease_expired':'旧授权租约已到期'}
         receipts = [(names.get(r[0],r[0]),r[1],labels[r[2]]) for r in db.execute('SELECT device,required,status FROM sc_direct_status ORDER BY device')]
-        body += section('直连端侧状态','<p>TCP 与 UDP 业务按协议、设备及目标端口授权。旧租约到期表示旧授权已阻断，不代表新授权已应用。外层可使用显式 IPv4 TCP 候选；请在 C 端配置并查看 axis-client status。端侧确认不是 TCP 路径在线证明。自动 TCP 打洞尚未集成。</p>'+table(['设备','要求版本','确认状态'],receipts,'等待签名配置'))
+        body += section('直连端侧状态','<p>TCP 与 UDP 业务按协议、设备及目标端口授权。旧租约到期表示旧授权已阻断，不代表新授权已应用。支持 UDP 直连和显式 IPv4 TCP 候选。自动 TCP 打洞为实验性功能，默认关闭，须在 C 端使用 --peer-tcp-auto 显式启用；首次连接可能较慢。端侧确认表示配置已应用，不代表当前 TCP 路径在线。</p>'+table(['设备','要求版本','确认状态'],receipts,'等待签名配置'))
     def select(key,label):
         return f'<label>{label}<select required name="{key}"><option value="">选择设备</option>{"".join(options)}</select></label>'
     inputs = select('src','源设备')+select('dst','目标设备')+'<label>协议<select name="proto"><option>tcp</option><option>udp</option></select></label><label>目标端口<input required type="number" min="1" max="65535" name="port"></label>'
@@ -116,6 +119,8 @@ def admin(db, users, devices, form):
 
 
 def subnets(db, owner, form, administrator=False):
+    if db.execute('SELECT mode FROM sc_mode WHERE id=1').fetchone()[0] != 'direct':
+        return section('IPv4 子网', '<p>当前使用服务器转发模式。子网声明与审批需要设备直连模式，暂未启用。</p>')
     rows = []
     for r in db.execute("""SELECT s.*,d.owner FROM sc_subnets s JOIN sc_devices d ON s.device=d.id"""):
         if not administrator and r['owner'] != owner:
