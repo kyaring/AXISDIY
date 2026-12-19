@@ -193,8 +193,17 @@ def main():
         with Accounts(args.root).transaction() as db:
             current = db.execute('SELECT mode FROM sc_mode WHERE id=1').fetchone()[0]
             if current != args.mode and db.execute('SELECT 1 FROM sc_material LIMIT 1').fetchone():
-                parser.error('mode changes require a separate deployment state')
-            db.execute('UPDATE sc_mode SET mode=? WHERE id=1',(args.mode,))
+                if args.sc_agent:
+                    # One-shot, explicit migration from legacy relay to direct on the
+                    # existing S/C database. Never performed by a silent restart.
+                    import os
+                    if os.environ.get('AXIS_MIGRATE_DIRECT') != '1':
+                        parser.error('mode changes require AXIS_MIGRATE_DIRECT=1 for an existing network')
+                    db.execute('UPDATE sc_mode SET mode=? WHERE id=1',(args.mode,))
+                else:
+                    parser.error('mode changes require a separate deployment state')
+            else:
+                db.execute('UPDATE sc_mode SET mode=? WHERE id=1',(args.mode,))
     if args.sc_agent:
         if not (args.axis and args.endpoint and args.network_state):
             parser.error('--sc-agent requires --axis, --endpoint and --network-state')

@@ -187,9 +187,32 @@ class Client(Mesh):
         cardpath = self.root/'member.card'
         if not cardpath.exists():
             if registered_card:
-                if not (self.root/'node.pq').exists():
-                    raise ValueError('registered Mesh identity missing; re-enrollment required')
                 raw = base64.b64decode(registered_card, validate=True)
+                legacy = self.root/'identity.conf'
+                legacy_raw = self.root/'legacy-identity.pq'
+                candidate = self.root/'legacy-card.json'
+                if not candidate.exists():
+                    if not legacy_raw.is_file():
+                        if not legacy.is_file():
+                            raise ValueError('legacy node identity unavailable for migration')
+                        for line in legacy.read_text().splitlines():
+                            if line.strip().lower().startswith('pqidentity'):
+                                rawhex = line.split('=', 1)[1].strip()
+                                if len(rawhex) != 2 * 7520:
+                                    raise ValueError('unexpected legacy identity size')
+                                write(legacy_raw, bytes.fromhex(rawhex))
+                                break
+                        else:
+                            raise ValueError('legacy PQIdentity missing')
+                    write(candidate, self.cli('migrate-card', legacy_raw, own))
+                if candidate.read_bytes().strip() != raw.strip():
+                    raise ValueError('legacy Mesh card does not match registered material')
+                if not (self.root/'node.pq').exists():
+                    if not legacy_raw.is_file():
+                        raise ValueError('legacy identity unavailable for key migration')
+                    self.cli('migrate-key', legacy_raw, self.root/'node.pq')
+                if (self.root/'node.pq').stat().st_size != 32 + 2560 + 2400 + 1312 + 1184:
+                    raise ValueError('unexpected migrated identity size')
             else:
                 raw = self.cli('init', own)
             if json.loads(raw)['address'] != own:
@@ -199,6 +222,8 @@ class Client(Mesh):
         if json.loads(raw)['address'] != own:
             raise ValueError('member card address mismatch')
         self.card = base64.b64encode(raw).decode()
+        # The migrated legacy identity keeps the same public node key; the new
+        # Mesh private file is only valid after that exact node-id check above.
         self.lease_id = None
         self.deadline = 0
         acl([],0)
