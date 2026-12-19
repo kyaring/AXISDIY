@@ -31,3 +31,16 @@
 本轮操作未将数据库、身份私钥或 token 写入仓库或交付卡；临时 token 文件已清理。线上仍是 OCI 同机测试 C + wjy C 的两节点验证，不代表三台独立物理设备或真实运营商网络验收。自动 TCP 仍默认关闭，当前使用 UDP direct 数据面。历史 legacy 服务的旧数据库和旧身份已按要求清除，旧非 SC 服务（axis-three 等）未触碰。
 
 部署代码基线：main `5acaae3`（含 hub 端口回退修复）；引擎 SHA256 `35ed05492285e462c2d4370b5e7524cda37cecd1dd1e520d1a2625474b157491`。
+
+## 宿主机虚拟 IP 访问（2026-12-20）
+
+用户要求 C 端像内网一样从宿主机直接使用虚拟 IP。wjy C 已从隔离 network namespace 切到宿主机网络栈：
+
+- wjy `axis-sc-c.service` 直接执行 `/usr/bin/python3 /opt/axis-sc-c/axis-client up --service --mode direct --server https://141.148.224.55:18445 ...`，不再经过 `enter`/`pasta`；`axis-sc-c-network`、`axis-sc-c-ns` 已停止并 disable（原 unit 备份在 `/opt/axis-sc-c/host-mode-backup/`）。`/var/lib/axis-sc-c` 身份与状态未清除。
+- 引擎 TUN 模板 `axis%d` 在宿主已有 legacy `axis0`（10.252.95.1/32）时自动创建 `axis1`（10.78.0.1/32），并安装 `10.78.0.2 dev axis1` 路由；legacy `axis0` 与 `axis-solo-*`、`axis-three` 服务保持运行。
+- `sc_direct.py` 改为按本机虚拟地址识别 mesh 接口；nft `inet axis_direct` 只匹配该精确接口（不再使用 `axis*` 通配），不会影响宿主其他 axis 接口；授权对端对额外放行双向 ICMP echo。OCI 测试 C 保持在原 namespace，只更新了同一份 `axis-client` 以应用新 ACL。
+- 代码基线 main `f81d358`；client zipapp SHA256 `35a3100801f400d5b0bd3bb7c63d1037e6873b86aec89e0b531877a92f11984e`。
+
+验收：wjy 宿主机 `ip addr` 显示 `axis1 10.78.0.1/32`；`ping 10.78.0.2` 成功（2/3，约 204 ms，首次丢包为路径重打洞）；`curl http://10.78.0.2:18081/` 返回 `AXIS SC two-host proof; source=10.78.0.1`；OCI 测试 C 侧 `ping 10.78.0.1` 2/2 成功；mesh 日志 `10.78.0.2 IPv4 direct`；`nft list table inet axis_direct` 无 axis0 规则；Web 入口 HTTP 200；配置版本持续刷新。
+
+边界：wjy 宿主 `inet filter input` 仍为 policy drop，从对端新发起到 wjy 宿主服务的入站 TCP 仍需宿主防火墙放行对应端口（已建连、ICMP 由现有规则/本表放行）；本测试仍为 OCI 测试 C + wjy C 两节点。
