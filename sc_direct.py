@@ -132,6 +132,17 @@ def client_status(root):
                 version=result.get('version'))
 
 
+def mesh_interface(own):
+    """Find the AXIS interface carrying this device's overlay address."""
+    for link in json.loads(sp.check_output(['ip','-j','addr'])):
+        if not link['ifname'].startswith('axis'):
+            continue
+        for addr in link.get('addr_info', []):
+            if addr.get('family') == 'inet' and addr.get('local') == own:
+                return link['ifname']
+    return None
+
+
 def acl(rules, seconds, subnets=(), own=None, mesh=None):
     # Kernel timeouts survive a stalled sync process. No conntrack bypass of lease.
     seconds = max(0, min(TTL, int(seconds)))
@@ -140,7 +151,9 @@ def acl(rules, seconds, subnets=(), own=None, mesh=None):
              'flush set inet axis_direct grants_v2']
     for chain in ('input', 'output', 'forward'):
         lines.append(f'add chain inet axis_direct {chain} {{ type filter hook {chain} priority -10; policy accept; }}')
+    iface = mesh or 'axis*'
     if seconds:
+        pairs = set()
         for rule in rules:
             # Historical signed leases contain UDP triples.
             src, dst, proto, port = (*rule[:2], 'udp', rule[2]) if len(rule) == 3 else rule
@@ -148,15 +161,23 @@ def acl(rules, seconds, subnets=(), own=None, mesh=None):
             if proto not in ('tcp', 'udp') or type(port) is not int or not 1 <= port <= 65535:
                 raise ValueError('invalid direct grant')
             lines.append(f'add element inet axis_direct grants_v2 {{ {src} . {dst} . {proto} . {port} timeout {seconds}s }}')
+            pairs.add((str(src), str(dst)))
         for chain, direction in (('input','iifname'), ('output','oifname')):
-            prefix = f'add rule inet axis_direct {chain} {direction} "axis*"'
+            prefix = f'add rule inet axis_direct {chain} {direction} "{iface}"'
             for proto in ('tcp', 'udp'):
                 lines.append(prefix + f' ct direction original ip saddr . ip daddr . meta l4proto . {proto} dport @grants_v2 counter accept')
                 lines.append(prefix + f' ct state established ct direction reply ip daddr . ip saddr . meta l4proto . {proto} sport @grants_v2 counter accept')
+        # Peers with an authorized relationship may also exchange ICMP echo.
+        for src, dst in sorted(pairs | {(dst, src) for src, dst in pairs}):
+            lines.append(f'add rule inet axis_direct input iifname "{iface}" ip saddr {src} ip daddr {dst} ip protocol icmp icmp type echo-request counter accept')
+            lines.append(f'add rule inet axis_direct output oifname "{iface}" ip saddr {src} ip daddr {dst} ip protocol icmp icmp type echo-request counter accept')
+            lines.append(f'add rule inet axis_direct input iifname "{iface}" ip saddr {dst} ip daddr {src} ip protocol icmp icmp type echo-reply counter accept')
+            lines.append(f'add rule inet axis_direct output oifname "{iface}" ip saddr {dst} ip daddr {src} ip protocol icmp icmp type echo-reply counter accept')
     from sc_subnet_runtime import firewall
     lines.extend(firewall(subnets, own, mesh, seconds))
-    for chain, direction in (('input','iifname'), ('output','oifname'), ('forward','iifname'), ('forward','oifname')):
-        lines.append(f'add rule inet axis_direct {chain} {direction} "axis*" counter drop')
+    if mesh or seconds:
+        for chain, direction in (('input','iifname'), ('output','oifname'), ('forward','iifname'), ('forward','oifname')):
+            lines.append(f'add rule inet axis_direct {chain} {direction} "{iface}" counter drop')
     sp.run(['nft','-f','-'], input='\n'.join(lines)+'\n', text=True, check=True, timeout=5)
 
 
@@ -209,8 +230,6 @@ class Mesh:
 class Client(Mesh):
     def __init__(self, root, axis, address, fingerprint, registered_card=None):
         super().__init__(root,axis)
-        if any(link['ifname'].startswith('axis') for link in json.loads(sp.check_output(['ip','-j','link']))):
-            raise ValueError('direct mode requires an unused dedicated network namespace')
         from sc_subnet_runtime import cleanup
         cleanup()
         self.subnet_state = None
@@ -225,6 +244,8 @@ class Client(Mesh):
         self.protected = []
         self.fingerprint = fingerprint
         own = str(ipaddress.IPv4Interface(address).ip)
+        if mesh_interface(own):
+            raise ValueError('direct virtual address already in use')
         self.own = own
         cardpath = self.root/'member.card'
         if not cardpath.exists():
@@ -358,8 +379,7 @@ class Client(Mesh):
             for _ in range(100):
                 if self.proc.poll() is not None:
                     raise OSError('direct Mesh failed; see mesh.log')
-                links = json.loads(sp.check_output(['ip','-j','addr']))
-                if any(x['ifname'].startswith('axis') for x in links):
+                if mesh_interface(self.own):
                     self.state = bundle_hash
                     break
                 time.sleep(.05)
@@ -367,7 +387,9 @@ class Client(Mesh):
                 raise OSError('direct interface unavailable')
         from sc_subnet_runtime import normalized, install
         entries = normalized(cfg.get('subnets', []), self.own, self.protected)
-        mesh = next(x['ifname'] for x in json.loads(sp.check_output(['ip','-j','link'])) if x['ifname'].startswith('axis'))
+        mesh = mesh_interface(self.own)
+        if not mesh:
+            raise OSError('direct interface unavailable')
         import sys
         from sc_subnet_runtime import cleanup
         helper_state = self.root/'subnet-lease.json'

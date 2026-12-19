@@ -1,5 +1,6 @@
 """Lease verification tests; real packet enforcement lives in test_direct_lab."""
 import base64
+import json
 from pathlib import Path
 import tempfile
 import time
@@ -61,21 +62,35 @@ class LeaseTests(unittest.TestCase):
         self.client.stop.assert_called_once()
 
 
+class InterfaceTests(unittest.TestCase):
+    def test_selects_interface_by_own_address(self):
+        from sc_direct import mesh_interface
+        links = [{'ifname':'axis0','addr_info':[{'family':'inet','local':'10.252.95.1'}]},
+                 {'ifname':'axis1','addr_info':[{'family':'inet','local':'10.78.0.1'}]}]
+        with patch('sc_direct.sp.check_output', return_value=json.dumps(links)):
+            self.assertEqual(mesh_interface('10.78.0.1'), 'axis1')
+            self.assertIsNone(mesh_interface('10.78.0.9'))
+
+
 class ACLTests(unittest.TestCase):
     def test_protocol_separation_and_no_established_bypass(self):
         from sc_direct import acl
         with patch('sc_direct.sp.run') as run:
             acl([('10.78.0.1','10.78.0.2','tcp',443),
-                 ('10.78.0.1','10.78.0.2',9000)], 120)
+                 ('10.78.0.1','10.78.0.2',9000)], 120, mesh='axis1')
         rules = run.call_args.kwargs['input']
         self.assertIn('10.78.0.1 . 10.78.0.2 . tcp . 443 timeout 60s', rules)
         self.assertIn('10.78.0.1 . 10.78.0.2 . udp . 9000 timeout 60s', rules)
+        self.assertIn('iifname "axis1"', rules)
+        self.assertNotIn('"axis*"', rules)
+        self.assertIn('ip protocol icmp icmp type echo-request counter accept', rules)
         for line in rules.splitlines():
-            if 'counter accept' in line:
+            if 'counter accept' in line and 'icmp' not in line:
                 self.assertIn('@grants_v2', line)
         with patch('sc_direct.sp.run') as run:
             acl([], 0)
         self.assertNotIn('counter accept', run.call_args.kwargs['input'])
+        self.assertNotIn('"axis*"', run.call_args.kwargs['input'])
 
     def test_invalid_protocol_never_installs(self):
         from sc_direct import acl
