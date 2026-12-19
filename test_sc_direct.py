@@ -84,6 +84,16 @@ class ACLTests(unittest.TestCase):
                 acl([('10.78.0.1','10.78.0.2','icmp',443)], 60)
         run.assert_not_called()
 
+    def test_old_engine_rejected_before_start(self):
+        import os
+        from sc_direct import Mesh
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {'AXIS_PEER_TCP_PORT':'42422'}, clear=True):
+            engine = Path(directory)/'engine'
+            engine.touch()
+            with patch('sc_direct.sp.check_output', side_effect=[b'axis-sc-direct-v1 5ca205db17a9e54ab84880f65a8f98a51dd68493', b'axis-peer-tcp-v2']):
+                with self.assertRaisesRegex(ValueError, 'peer TCP capable'):
+                    Mesh(Path(directory)/'state', engine)
+
     def test_automatic_requires_explicit_consent(self):
         import os
         from sc_direct import configure_tcp
