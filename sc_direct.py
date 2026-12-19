@@ -426,6 +426,7 @@ def worker(root, network_state, axis, endpoint):
         next_renew = 0
         compiled_policy = None
         confirmation_versions = {}
+        pending_migration = False
         try:
             while True:
                 try:
@@ -441,7 +442,6 @@ def worker(root, network_state, axis, endpoint):
                             bundle_data = ('','')
                             last_members = material
                             next_renew = 0
-                            time.sleep(1)
                             continue
                         if material != last_members:
                             engine.stop()
