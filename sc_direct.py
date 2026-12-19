@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import sqlite3
 import subprocess as sp
 import time
 
@@ -25,6 +26,7 @@ class LeaseExpired(ValueError):
 
 def configure_tcp(root, port=None, candidate_file=None, disable=False):
     """Persist explicit operator configuration; never derive TCP from UDP mappings."""
+    os.environ.pop('AXIS_PEER_TCP_AUTO_FILE', None)
     path = Path(root)/'peer-tcp.json'
     cfg = json.loads(path.read_text()) if path.exists() else {}
     if disable:
@@ -69,8 +71,8 @@ def client_status(root):
     tcp = root/'peer-tcp.json'
     tcp = json.loads(tcp.read_text()) if tcp.exists() else {}
     return dict(mode=cfg.get('mode', 'unknown'), stopped=(root/'stopped').exists(),
-                configured_transport='explicit-tcp-with-udp-fallback' if tcp else 'udp',
-                peer_tcp=tcp, automatic_tcp_hole_punching=False,
+                configured_transport=('explicit-tcp-with-udp-fallback' if tcp.get('file') else 'automatic-tcp-with-udp-fallback') if tcp else 'udp',
+                peer_tcp=tcp, automatic_tcp_hole_punching=bool(tcp.get('port') and not tcp.get('file')),
                 live_path='unknown; inspect network/mesh.log and packet capture',
                 lease_expires=cfg.get('expires'),
                 lease_current=bool(cfg.get('expires', 0) > time.time()),
@@ -113,7 +115,7 @@ class Mesh:
             raise ValueError('requires the pinned direct-only Mesh build')
         if os.environ.get('AXIS_PEER_TCP_PORT') or os.environ.get('AXIS_PEER_TCP_FILE'):
             capability = sp.check_output([self.axis, '--peer-tcp-version'],timeout=5).decode().strip()
-            if capability != 'axis-peer-tcp-v1':
+            if capability != 'axis-peer-tcp-v2':
                 raise ValueError('requires the peer TCP capable direct-only Mesh build')
         self.proc = None
         self.state = None
@@ -218,6 +220,14 @@ class Client(Mesh):
             return
         if not pinned.exists():
             write(pinned,signer.encode())
+        if os.environ.get('AXIS_PEER_TCP_PORT') and not os.environ.get('AXIS_PEER_TCP_FILE'):
+            candidates = self.root/'tcp-auto.candidates'
+            rows = []
+            for overlay, outer, port, expires in cfg.get('tcp_candidates', []):
+                if expires > now:
+                    rows.append(f'{ipaddress.IPv4Address(overlay)} {ipaddress.IPv4Address(outer)} {int(port)}')
+            write(candidates, ('\n'.join(rows)+'\n').encode() if rows else b'')
+            os.environ['AXIS_PEER_TCP_AUTO_FILE'] = str(candidates)
         bundle_hash = hashlib.sha256(cfg['members'].encode()).hexdigest()
         if cfg.get('retired') or not cfg['members']:
             self.stop()
@@ -265,63 +275,72 @@ def worker(root, network_state, axis, endpoint):
         confirmation_versions = {}
         try:
             while True:
-                with store.transaction() as db:
-                    devices = list(db.execute('SELECT d.*,m.card FROM sc_devices d JOIN sc_material m ON m.device=d.id WHERE d.legacy_role IS NULL AND d.revoked=0 AND d.id NOT IN (SELECT device FROM sc_retired) ORDER BY d.id'))
-                    material = [(r['id'],r['card']) for r in devices]
-                    desired, applied = db.execute('SELECT desired,applied FROM sc_policy').fetchone()
-                    if material != last_members:
-                        engine.stop()
-                        bundle_data = ('','')
-                        if len(devices) >= 2:
-                            if len(devices) > 17:
-                                raise ValueError('upstream WAN Mesh limit is 17 members')
-                            cards = []
-                            for r in devices:
-                                path = network_state/f"card-{r['id']}.json"
-                                raw = base64.b64decode(r['card'],validate=True)
-                                if json.loads(raw)['address'] != str(ipaddress.IPv4Interface(r['address']).ip):
-                                    raise ValueError('Mesh address does not match registered device')
-                                write(path,raw)
-                                cards.append(path)
-                            serialpath = network_state/'serial'
-                            serial = int(serialpath.read_text())+1 if serialpath.exists() else 1
-                            write(serialpath,str(serial).encode())
-                            bundle = network_state/f'bundle-{serial}'
-                            engine.cli('sign',bundle,*cards,'--hub',hubcard,'--version',serial)
-                            bundle_data = tuple(base64.b64encode((bundle/name).read_bytes()).decode() for name in ('members.pq','admin.pub'))
-                            engine.start('hub',bundle)
-                        last_members = material
-                        next_renew = 0
-                    if engine.proc and engine.proc.poll() is not None:
-                        raise OSError('Mesh coordinator exited')
-                    now = int(time.time())
-                    db.execute("UPDATE sc_direct_status SET status='lease_expired' WHERE deadline<=? AND status='pending'",(now,))
-                    db.execute("UPDATE sc_direct_status SET status='confirmed' WHERE EXISTS (SELECT 1 FROM sc_material m WHERE m.device=sc_direct_status.device AND m.applied>=sc_direct_status.required)")
-                    if confirmation_versions and desired == compiled_policy:
-                        confirmed = all(db.execute('SELECT applied FROM sc_material WHERE device=?',(i,)).fetchone()[0] is not None and db.execute('SELECT applied FROM sc_material WHERE device=?',(i,)).fetchone()[0] >= v for i,v in confirmation_versions.items())
-                        if confirmed:
-                            db.execute('UPDATE sc_policy SET applied=desired')
-                            db.execute('UPDATE sc_devices SET revoked=1 WHERE id IN (SELECT device FROM sc_retired)')
-                    if now >= next_renew or desired != compiled_policy:
-                        rules = []
-                        by_id = {r['id']:r for r in devices}
-                        for src,dst,proto,port in db.execute('SELECT * FROM sc_grants'):
-                            if src in by_id and dst in by_id and proto in ('tcp', 'udp') and by_id[src]['owner']==by_id[dst]['owner']:
-                                rules.append((str(ipaddress.IPv4Interface(by_id[src]['address']).ip),str(ipaddress.IPv4Interface(by_id[dst]['address']).ip),proto,port))
-                        for r in db.execute('SELECT * FROM sc_devices WHERE legacy_role IS NULL AND revoked=0'):
-                            retired = r['id'] not in by_id
-                            own = str(ipaddress.IPv4Interface(r['address']).ip)
-                            cfg = dict(mode='direct',recipient=r['fingerprint'],issued=now,expires=now+TTL,signer=public_text(key),
-                                       members='' if retired else bundle_data[0],admin=bundle_data[1],
-                                       rules=[x for x in rules if own in x[:2]],retired=retired)
-                            cfg['signature'] = base64.b64encode(key.sign(message('direct-lease',cfg))).decode()
-                            db.execute('INSERT INTO sc_configs VALUES(?,1,?) ON CONFLICT(device) DO UPDATE SET config=excluded.config,version=sc_configs.version+1',(r['id'],json.dumps(cfg)))
-                        if desired != compiled_policy:
-                            confirmation_versions = {r[0]:r[1] for r in db.execute('SELECT c.device,c.version FROM sc_configs c JOIN sc_material m ON m.device=c.device JOIN sc_devices d ON d.id=c.device WHERE d.revoked=0')}
-                            for device, version in confirmation_versions.items():
-                                db.execute("INSERT INTO sc_direct_status VALUES(?,?,?,'pending') ON CONFLICT(device) DO UPDATE SET required=excluded.required,deadline=excluded.deadline,status='pending'",(device,version,now+TTL))
-                        compiled_policy = desired
-                        next_renew = now+RENEW
+                try:
+                    with store.transaction() as db:
+                        devices = list(db.execute('SELECT d.*,m.card FROM sc_devices d JOIN sc_material m ON m.device=d.id WHERE d.legacy_role IS NULL AND d.revoked=0 AND d.id NOT IN (SELECT device FROM sc_retired) ORDER BY d.id'))
+                        material = [(r['id'],r['card']) for r in devices]
+                        desired, applied = db.execute('SELECT desired,applied FROM sc_policy').fetchone()
+                        if material != last_members:
+                            engine.stop()
+                            bundle_data = ('','')
+                            if len(devices) >= 2:
+                                if len(devices) > 17:
+                                    raise ValueError('upstream WAN Mesh limit is 17 members')
+                                cards = []
+                                for r in devices:
+                                    path = network_state/f"card-{r['id']}.json"
+                                    raw = base64.b64decode(r['card'],validate=True)
+                                    if json.loads(raw)['address'] != str(ipaddress.IPv4Interface(r['address']).ip):
+                                        raise ValueError('Mesh address does not match registered device')
+                                    write(path,raw)
+                                    cards.append(path)
+                                serialpath = network_state/'serial'
+                                serial = int(serialpath.read_text())+1 if serialpath.exists() else 1
+                                write(serialpath,str(serial).encode())
+                                bundle = network_state/f'bundle-{serial}'
+                                engine.cli('sign',bundle,*cards,'--hub',hubcard,'--version',serial)
+                                bundle_data = tuple(base64.b64encode((bundle/name).read_bytes()).decode() for name in ('members.pq','admin.pub'))
+                                engine.start('hub',bundle)
+                            last_members = material
+                            next_renew = 0
+                        if engine.proc and engine.proc.poll() is not None:
+                            raise OSError('Mesh coordinator exited')
+                        now = int(time.time())
+                        db.execute("UPDATE sc_direct_status SET status='lease_expired' WHERE deadline<=? AND status='pending'",(now,))
+                        db.execute("UPDATE sc_direct_status SET status='confirmed' WHERE EXISTS (SELECT 1 FROM sc_material m WHERE m.device=sc_direct_status.device AND m.applied>=sc_direct_status.required)")
+                        if confirmation_versions and desired == compiled_policy:
+                            confirmed = all(db.execute('SELECT applied FROM sc_material WHERE device=?',(i,)).fetchone()[0] is not None and db.execute('SELECT applied FROM sc_material WHERE device=?',(i,)).fetchone()[0] >= v for i,v in confirmation_versions.items())
+                            if confirmed:
+                                db.execute('UPDATE sc_policy SET applied=desired')
+                                db.execute('UPDATE sc_devices SET revoked=1 WHERE id IN (SELECT device FROM sc_retired)')
+                        if now >= next_renew or desired != compiled_policy:
+                            rules = []
+                            by_id = {r['id']:r for r in devices}
+                            for src,dst,proto,port in db.execute('SELECT * FROM sc_grants'):
+                                if src in by_id and dst in by_id and proto in ('tcp', 'udp') and by_id[src]['owner']==by_id[dst]['owner']:
+                                    rules.append((str(ipaddress.IPv4Interface(by_id[src]['address']).ip),str(ipaddress.IPv4Interface(by_id[dst]['address']).ip),proto,port))
+                            for r in db.execute('SELECT * FROM sc_devices WHERE legacy_role IS NULL AND revoked=0'):
+                                retired = r['id'] not in by_id
+                                own = str(ipaddress.IPv4Interface(r['address']).ip)
+                                cfg = dict(mode='direct',recipient=r['fingerprint'],issued=now,expires=now+TTL,signer=public_text(key),
+                                           members='' if retired else bundle_data[0],admin=bundle_data[1],
+                                           rules=[x for x in rules if own in x[:2]],retired=retired,
+                                           tcp_candidates=[(str(ipaddress.IPv4Interface(d['address']).ip), c['ip'], c['port'], c['expires'])
+                                                           for d in devices if d['owner']==r['owner'] and d['id']!=r['id']
+                                                           for c in db.execute('SELECT * FROM sc_tcp_candidates WHERE device=? AND expires>?',(d['id'],now))])
+                                cfg['signature'] = base64.b64encode(key.sign(message('direct-lease',cfg))).decode()
+                                db.execute('INSERT INTO sc_configs VALUES(?,1,?) ON CONFLICT(device) DO UPDATE SET config=excluded.config,version=sc_configs.version+1',(r['id'],json.dumps(cfg)))
+                            if desired != compiled_policy:
+                                confirmation_versions = {r[0]:r[1] for r in db.execute('SELECT c.device,c.version FROM sc_configs c JOIN sc_material m ON m.device=c.device JOIN sc_devices d ON d.id=c.device WHERE d.revoked=0')}
+                                for device, version in confirmation_versions.items():
+                                    db.execute("INSERT INTO sc_direct_status VALUES(?,?,?,'pending') ON CONFLICT(device) DO UPDATE SET required=excluded.required,deadline=excluded.deadline,status='pending'",(device,version,now+TTL))
+                            compiled_policy = desired
+                            next_renew = now+RENEW
+                except sqlite3.OperationalError as error:
+                    if error.sqlite_errorcode not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                        raise
+                    # Existing endpoint leases still expire; never extend on failure.
+                    print('Direct lease database busy; retrying', flush=True)
                 time.sleep(1)
         finally:
             engine.stop()

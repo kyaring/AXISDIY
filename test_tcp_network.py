@@ -1,4 +1,4 @@
-"""Reachable peer TCP integration: explicit test DNAT, outer UDP blocked."""
+"""S/C business regression: automatic TCP, explicit DNAT TCP, or outer UDP."""
 import json
 import os
 from pathlib import Path
@@ -8,14 +8,27 @@ import subprocess as sp
 import sys
 import time
 
-from test_sc_network import until
+from test_sc_network import until as wait_until
+
+
+def until(check):
+    def ready():
+        try:
+            return check()
+        except sqlite3.OperationalError as error:
+            if error.sqlite_errorcode not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                raise
+            return False
+    ready.__name__ = check.__name__
+    wait_until(ready)
 
 
 def exercise(axis,tmp,launch,run):
     use_tcp = os.environ.get('SC_TEST_OUTER_UDP') != '1'
+    automatic = use_tcp and os.environ.get('SC_TEST_TCP_AUTO') == '1'
     candidates = tmp/'tcp-candidates'
     candidates.write_text('')
-    # Isolated NATs with explicit TCP DNAT installed below.
+    # Isolated NATs; only explicit mode installs DNAT below.
     for i in (1,2):
         run('nft','-f','-',ns=f'nat{i}',data='add chain ip edge input { type filter hook input priority 0; policy drop; }\n')
     cert,key = tmp/'cert',tmp/'key'
@@ -61,7 +74,7 @@ def exercise(axis,tmp,launch,run):
         tokenfile = tmp/(node+'.token')
         tokenfile.write_text(token)
         processes[node] = launch(node,*mount,'env','PATH='+str(shim)+':'+os.environ['PATH'],'SC_NFT_FAIL='+str(tmp/(node+'.nft-fail')),'sh','-c','exec "$@" < "$0"',tokenfile,*py,client,
-                                'up','--mode','direct',*(['--peer-tcp-port','42422','--peer-tcp-file',candidates] if use_tcp else []),'--server',url,'--token','--state',tmp/node,
+                                'up','--mode','direct',*(['--peer-tcp-port','42422',*([] if automatic else ['--peer-tcp-file',candidates])] if use_tcp else []),'--server',url,'--token','--state',tmp/node,
                                 '--ca',cert,'--axis',axis,'--interval','1','--name',node)
         until(lambda: db.execute('SELECT 1 FROM sc_devices JOIN sc_material ON device=id WHERE name=?',(node,)).fetchone())
         ids[node], address = db.execute('SELECT id,address FROM sc_devices WHERE name=?',(node,)).fetchone()
@@ -69,7 +82,7 @@ def exercise(axis,tmp,launch,run):
     candidates.write_text(''.join(addresses[n]+' '+ip+' 42422\n' for n,ip in
         [('home','192.0.2.2'),('mobile','192.0.2.3'),('web','192.0.2.4')]))
     if use_tcp:
-        for i in (1,2):
+        for i in (() if automatic else (1,2)):
             run('nft','-f','-',ns=f'nat{i}',data=f'''add chain ip edge pre {{ type nat hook prerouting priority dstnat; }}
     add rule ip edge pre iifname "wan0" tcp dport 42422 dnat to 10.8.{i}.2:42422
     insert rule ip edge forward tcp dport 42422 accept
@@ -127,7 +140,27 @@ while True:
     packets = run('tcpdump','-Z','root','-nn','-r',tmp/'peer.pcap',('tcp port 42422' if use_tcp else 'udp'))
     assert re.search(r'192\.0\.2\.2\.\d+ > 192\.0\.2\.3\.\d+',packets) and re.search(r'192\.0\.2\.3\.\d+ > 192\.0\.2\.2\.\d+',packets)
     (tmp/'peer-payload.txt').write_text(packets)
+    if automatic:
+        assert '192.0.2.2.42422 > 192.0.2.3.42422' in packets
+        assert '192.0.2.3.42422 > 192.0.2.2.42422' in packets
+        observed = list(db.execute('SELECT device,ip,port,expires FROM sc_tcp_candidates'))
+        assert len(observed) == 3 and all(r[2] == 42422 for r in observed)
+        (tmp/'tcp-observations.json').write_text(json.dumps(observed))
+        for nat in ('nat1','nat2'):
+            rules = run('nft','list','ruleset',ns=nat)
+            assert 'dnat' not in rules
+            (tmp/(nat+'-rules.txt')).write_text(rules)
     print('C-C packets captured in both directions; outer transport='+('TCP (outer UDP blocked)' if use_tcp else 'UDP'),flush=True)
+    if automatic:
+        # A transient control-store writer must not terminate lease renewal.
+        db.execute('BEGIN IMMEDIATE')
+        try:
+            time.sleep(7)
+            assert agent.poll() is None
+        finally:
+            db.execute('COMMIT')
+        until(probe)
+        print('Transient control database writer did not terminate lease worker',flush=True)
     run('ip','link','set','eth0','down',ns='mobile')
     assert not probe()
     run('ip','link','set','eth0','up',ns='mobile')
@@ -170,8 +203,8 @@ while True:
     established = https.request()
     for node in ('home','mobile','web'):
         status = json.loads(run(*py,client,'status','--state',tmp/node,ns=node))
-        assert status['configured_transport'] == ('explicit-tcp-with-udp-fallback' if use_tcp else 'udp')
-        assert status['lease_current'] and not status['automatic_tcp_hole_punching']
+        assert status['configured_transport'] == (('automatic-tcp-with-udp-fallback' if automatic else 'explicit-tcp-with-udp-fallback') if use_tcp else 'udp')
+        assert status['lease_current'] and status['automatic_tcp_hole_punching'] == automatic
         (tmp/(node+'-status.json')).write_text(json.dumps(status))
     for process in processes.values():
         process.send_signal(19)

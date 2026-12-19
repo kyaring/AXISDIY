@@ -48,7 +48,7 @@ class Accounts(Registry):
         value = f'{int(time.time())+60}.{secrets.token_hex(24)}'
         return value + '.' + hmac.digest(self.challenge_key, value.encode(), 'sha256').hex()
 
-    def prove(self, operation, fields):
+    def prove(self, operation, fields, observed=None):
         fields = dict(fields)
         signature = base64.b64decode(fields.pop('signature'), validate=True)
         required = {'token', 'name'} if operation == 'enroll' else {'device'}
@@ -79,6 +79,14 @@ class Accounts(Registry):
                                 (fingerprint,)).fetchone()
             if not device or fields['device'] not in (None, device['id']):
                 raise PermissionError
+            if operation == 'tcp-observe':
+                if observed is None or device['revoked'] or db.execute('SELECT mode FROM sc_mode WHERE id=1').fetchone()[0] != 'direct' or db.execute('SELECT 1 FROM sc_retired WHERE device=?',(device['id'],)).fetchone():
+                    raise PermissionError
+                import ipaddress
+                address = str(ipaddress.IPv4Address(observed[0]))
+                db.execute('INSERT INTO sc_tcp_candidates VALUES(?,?,?,?) ON CONFLICT(device) DO UPDATE SET ip=excluded.ip,port=excluded.port,expires=excluded.expires',
+                           (device['id'],address,observed[1],int(time.time())+30))
+                return {'observed': [address, observed[1]]}
             if operation == 'logout':
                 if db.execute('INSERT OR IGNORE INTO sc_retired VALUES(?)', (device['id'],)).rowcount:
                     db.execute('DELETE FROM sc_grants WHERE src=? OR dst=?', (device['id'], device['id']))
@@ -214,14 +222,14 @@ class Console(Handler):
                 raise ValueError
             body = self.rfile.read(size).decode()
             store = self.server.store
-            if self.path in ('/api/challenge','/api/enroll','/api/sync','/api/material','/api/ack','/api/logout'):
+            if self.path in ('/api/challenge','/api/enroll','/api/sync','/api/material','/api/ack','/api/logout','/api/tcp-observe'):
                 fields = json.loads(body)
                 if self.headers.get_content_type() != 'application/json' or not isinstance(fields,dict):
                     raise ValueError
                 if self.path == '/api/challenge':
                     return self.json_page(200, {'challenge':store.challenge()})
                 operation = self.path.split('/')[-1]
-                result = store.prove(operation, fields)
+                result = store.prove(operation, fields, self.client_address if operation == 'tcp-observe' else None)
                 return self.json_page(201 if operation == 'enroll' else 200, result)
             if self.headers.get_content_type() != 'application/x-www-form-urlencoded':
                 raise ValueError
