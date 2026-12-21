@@ -39,13 +39,27 @@ def patch(root):
             ("type == AXIS_MSG_CONF && !s->dev.npeers", "type == AXIS_MSG_HELLO && !s->dev.npeers"),
             ("""void queue(Stream *s, uint8_t kind, const void *data, size_t n) {
 """, """void queue(Stream *s, uint8_t kind, const void *data, size_t n) {
-    /* Defense in depth: this binary never queues forwarded peer data. */
-    if (kind == 'F' || kind == 'X') {
+    /* Forwarded peer data is only queued on hub relay streams. */
+    if ((kind == 'F' || kind == 'X') && (!relay_fallback || local_id >= 0)) {
         s->fail = 1;
         return;
     }
 """),
-            ("    relay = only;", '    CHECK(!only, "direct-only build rejects relay-only");\n    relay = 0;'),
+            ("int local_id, relay, udp[2] = {-1, -1};",
+             "int local_id, relay, udp[2] = {-1, -1};\n"
+             "/* 1 once a signed policy allows the hub to relay for direct peers. */\n"
+             "int relay_fallback;"),
+            ("static void connect_hub(void) {",
+             "static int env_flag(const char *name) {\n"
+             "    const char *value = getenv(name);\n"
+             "    return value && *value == '1';\n"
+             "}\n"
+             "static void connect_hub(void) {"),
+            ("    relay = only;",
+             "    /* Relay state gates STUN observation and path selection. Hub data relay\n"
+             "       uses relay_fallback, so direct paths stay preferred. */\n"
+             "    relay = 0;\n"
+             "    relay_fallback = env_flag(\"AXIS_RELAY_FALLBACK\");"),
         ],
     }
     from axis_peer_tcp import transform

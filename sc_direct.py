@@ -196,6 +196,9 @@ class Mesh:
         self.proc = None
         self.state = None
         self.output = None
+        # Hub relay fallback is opt-in: hubs start with it, clients only when the
+        # signed lease allowed it for this roster.
+        self.relay = False
 
     def cli(self, *args):
         return sp.check_output([self.axis, '--home', self.root, *map(str,args)],
@@ -223,8 +226,9 @@ class Mesh:
             if os.getppid() != parent:
                 os._exit(1)
         self.output = (self.root/'mesh.log').open('ab', buffering=0)
+        env = dict(os.environ, AXIS_RELAY_FALLBACK='1' if self.relay else '0')
         self.proc = sp.Popen([self.axis,'--home',self.root,role,bundle],
-                             preexec_fn=lifetime, stdout=self.output, stderr=self.output)
+                             preexec_fn=lifetime, stdout=self.output, stderr=self.output, env=env)
 
 
 class Client(Mesh):
@@ -375,6 +379,7 @@ class Client(Mesh):
             for name in ('members.pq','admin.pub'):
                 write(bundle/name,base64.b64decode(cfg['members'] if name=='members.pq' else cfg['admin'],validate=True))
             self.cli('verify',bundle)
+            self.relay = bool(cfg.get('relay'))
             self.start('join',bundle)
             for _ in range(100):
                 if self.proc.poll() is not None:
@@ -492,6 +497,7 @@ def worker(root, network_state, axis, endpoint):
                                 bundle = network_state/f'bundle-{serial}'
                                 engine.cli('sign',bundle,*cards,'--hub',hubcard,'--version',serial)
                                 bundle_data = tuple(base64.b64encode((bundle/name).read_bytes()).decode() for name in ('members.pq','admin.pub'))
+                                engine.relay = True
                                 engine.start('hub',bundle)
                             last_members = material
                             next_renew = 0
@@ -519,6 +525,7 @@ def worker(root, network_state, axis, endpoint):
                                 cfg = dict(mode='direct',recipient=r['fingerprint'],issued=now,expires=now+TTL,signer=public_text(key),
                                            members='' if retired else bundle_data[0],admin=bundle_data[1],
                                            rules=[x for x in rules if own in x[:2]],retired=retired,
+                                           relay=True,
                                            tcp_candidates=[(str(ipaddress.IPv4Interface(d['address']).ip), c['ip'], c['port'], c['expires'])
                                                            for d in devices if d['owner']==r['owner'] and d['id']!=r['id']
                                                            for c in db.execute('SELECT * FROM sc_tcp_candidates WHERE device=? AND expires>?',(d['id'],now))])
