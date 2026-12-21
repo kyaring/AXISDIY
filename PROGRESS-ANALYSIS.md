@@ -45,7 +45,7 @@
 4. **百台并发传输**：只验证了同时在线与单对业务互访，未测全网并发吞吐。
 5. **aarch64 与 Windows/macOS/移动端**：前者仅交叉构建，后者无发行包，见 [PLATFORMS.md](PLATFORMS.md)。
 
-线上 OCI S 与 wjy C 仍运行此前部署的版本，未切换到本文所述构建。
+线上 WJY C、OCI Web、S agent 与 OCI 测试 C 已升级至 6fb1413，验证记录见 [部署记录](DIRECT-REDEPLOY.md)。
 
 ## 五、审核记录
 

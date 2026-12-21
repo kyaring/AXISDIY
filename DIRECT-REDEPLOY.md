@@ -55,3 +55,7 @@
 - wjy 与 OCI 的 `axis-three`、`axis-solo-engine/network/ns/home-proof` 均停止并 disable；原 unit 备份在 `/opt/axis-sc-c/legacy-backup/` 与 `/opt/axis-sc-proof/legacy-backup/`，`/etc/axis-three`、`/opt/axis-solo-enroll` 文件保留未删。HWSG 侧旧节点未触碰。
 - 清理后宿主 `axis0` 名字释放，两端 C 重启后接口均回到 `axis0`（wjy 10.78.0.1/32，OCI 10.78.0.2/32），nft `inet axis_direct` 只匹配精确 `axis0`。
 - 验收：wjy 宿主 `ping 10.78.0.2` 3/3、`curl http://10.78.0.2:18081/` 返回 `source=10.78.0.1`；OCI 侧 proof-data active 并监听 `10.78.0.2:18081`；Web HTTP 200；`test` 用户 `/devices` 仍显示 2 台设备；旧服务均 inactive/disabled。
+
+## 线上升级至 6fb1413
+
+WJY C 与 OCI Web、S agent、测试 C 已分段重启。两台设备均报告新版容量能力，验收时配置版本与已应用版本相等。旧部署沿用 17 台兼容额度，中继关闭。通过 10.78.0.2 的 SSH 可登录，18081 回包源为 10.78.0.1，WJY 记录 IPv4 direct。公网登录页 HTTP 200，TLS 校验通过。两端回切定时器已停止，旧程序保存在各机 /opt/axis-release-6fb1413。运行引擎 SHA256 为 a2f7d9458cd0d554ace64907a66f325a49f9fe658188a79ea9a33fcf93032ea6。
