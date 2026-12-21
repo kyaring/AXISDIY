@@ -29,7 +29,7 @@ def patch(root):
             ("type == AXIS_MSG_CONF && !s->dev.npeers", "type == AXIS_MSG_HELLO && !s->dev.npeers"),
             ("""void queue(Stream *s, uint8_t kind, const void *data, size_t n) {
 """, """void queue(Stream *s, uint8_t kind, const void *data, size_t n) {
-    /* Defense in depth: this binary never queues forwarded peer data. */
+    /* Reject X unconditionally; F requires a configured relay policy path. */
     if (kind == 'X' || (kind == 'F' && !getenv("AXIS_SC_RELAY_POLICY"))) {
         s->fail = 1;
         return;

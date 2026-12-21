@@ -12,13 +12,13 @@
 | WAN 容量 20 / 50 / 100 台 | 已验收（单机隔离环境） | [SCALE.md](SCALE.md) |
 | 自动 TCP（实验性，默认关闭） | 已验收（隔离环境） | [TCP-REPAIR.md](TCP-REPAIR.md) |
 | 显式 TCP / UDP / 子网 | 已验收（隔离环境） | [JOINT-VALIDATION.md](JOINT-VALIDATION.md) |
-| hub 中继兜底 | **默认关闭；开关已实现但按审核当前不可用** | `sc-tasks/13-review-increment.md` R1、R2 |
+| hub 中继兜底 | 默认关闭；隔离双 NAT 兜底、撤权和切回直连通过 | [中继验收记录](RELAY-FEASIBILITY.md) |
 | 性能基线 | 单次样本，未做重复统计 | [bench/README.md](bench/README.md) |
 | 冷启动测量工具 | 已重写，新口径尚无生产实测 | [COLDSTART.md](COLDSTART.md) |
 
 ## 二、20 / 50 / 100 台容量
 
-`--wan-capacity 20|50|100` 选择档位，按整个部署的 C 数量计算，hub 另计。大于 17 台使用 `AXISWN6` 名单格式，与旧格式互读。入库事务内拒绝超额设备，token 保留；退役一台可补一台。升级条件见 [SCALE.md](SCALE.md)。
+`--wan-capacity 20|50|100` 选择档位，按整个部署的 C 数量计算，hub 另计。大于 17 台使用 `AXISWN6` 名单格式，新引擎可读旧名单，旧引擎拒绝 AXISWN6；加入第 18 台前须升级 hub 和现有 C。入库事务内拒绝超额设备，token 保留；退役一台可补一台。升级条件见 [SCALE.md](SCALE.md)。
 
 隔离实测（同一台 Linux 主机，整组就绪值）：
 
@@ -41,7 +41,7 @@
 
 1. **真实异地与运营商 NAT**：没有成功率数据；已测条件为 IPv4、端口保持、观察映射对 peer 可用、两端时钟大致同步。
 2. **新旧客户端混合**：只验证了旧引擎被拒绝的路径，不等于完整混合版本验收。
-3. **中继兜底**：开关默认关闭；当前实现存在审核阻塞项（授权时间基准不一致、策略文件读取竞态），修复前不得对外宣称可用。
+3. **中继兜底**：开关默认关闭；隔离实验已验收，尚缺生产部署与百台并发中继数据。
 4. **百台并发传输**：只验证了同时在线与单对业务互访，未测全网并发吞吐。
 5. **aarch64 与 Windows/macOS/移动端**：前者仅交叉构建，后者无发行包，见 [PLATFORMS.md](PLATFORMS.md)。
 
@@ -49,7 +49,7 @@
 
 ## 五、审核记录
 
-- [sc-tasks/13-review-increment.md](sc-tasks/13-review-increment.md)：20/50/100 台与中继增量审核，4 项须修、4 项文档须更正。
+- [sc-tasks/13-review-increment.md](sc-tasks/13-review-increment.md)：20/50/100 台与中继增量审核，含逐项复核与证据边界。
 - [sc-tasks/9-review.md](sc-tasks/9-review.md) 与 [sc-tasks/9-review-status.md](sc-tasks/9-review-status.md)：卡9 原报告及当前状态补核。
 
 没有为了通过实验放宽认证、放开未授权流量或修改宿主 TCP 参数。
