@@ -33,3 +33,5 @@ Web 使用低权限账户。网络代理和设备同步进程需有管理所在�
 ## WAN 设备容量
 
 Linux direct 版支持 20、50、100 三档配置；容量按整个部署的 C 数量计算。升级现有部署和具体实测范围见 [WAN 容量说明](SCALE.md)。
+
+可选 hub 中继由 S agent 配置，见 [中继部署与验收](RELAY-FEASIBILITY.md)。

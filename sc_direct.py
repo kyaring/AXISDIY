@@ -143,6 +143,11 @@ def mesh_interface(own):
     return None
 
 
+def relay_policy(path, rules, deadline):
+    pairs = sorted({tuple(sorted((str(ipaddress.IPv4Address(r[0])),str(ipaddress.IPv4Address(r[1]))))) for r in rules})
+    write(path,(str(int(deadline*1000))+'\n'+''.join(f'{a} {b}\n' for a,b in pairs)).encode())
+
+
 def acl(rules, seconds, subnets=(), own=None, mesh=None, existing=(), dedicated=False):
     # Kernel timeouts survive a stalled sync process. No conntrack bypass of lease.
     seconds = max(0, min(TTL, int(seconds)))
@@ -234,6 +239,9 @@ class Mesh:
                 os._exit(1)
         self.output = (self.root/'mesh.log').open('ab', buffering=0)
         env = os.environ.copy()
+        env.pop('AXIS_SC_RELAY_POLICY',None)
+        if role == 'join' or os.environ.get('AXIS_SC_RELAY') == '1':
+            env['AXIS_SC_RELAY_POLICY'] = str(self.root/'relay-policy')
         env.pop('AXIS_WAN_PROBE_FILE',None)
         if role == 'join' and self.probe_file:
             env['AXIS_WAN_PROBE_FILE'] = str(self.probe_file)
@@ -404,6 +412,7 @@ class Client(Mesh):
                     rows.append(f'{ipaddress.IPv4Address(overlay)} {ipaddress.IPv4Address(outer)} {int(port)}')
             write(candidates, ('\n'.join(rows)+'\n').encode() if rows else b'')
             os.environ['AXIS_PEER_TCP_AUTO_FILE'] = str(candidates)
+        relay_policy(self.root/'relay-policy',cfg['rules'] if cfg.get('relay') and not cfg.get('retired') else [],self.deadline)
         bundle_hash = cfg.get('roster_digest')
         if bundle_hash:
             if not self.cached_roster or self.cached_roster[0] != bundle_hash:
@@ -559,6 +568,7 @@ def worker(root, network_state, axis, endpoint):
                                     roster_digest = hashlib.sha256(bundle_data[0].encode()).hexdigest()
                                     db.execute('INSERT OR REPLACE INTO sc_wan_roster VALUES(1,?,?)',
                                                (roster_digest,bundle_data[0]))
+                                relay_policy(network_state/'relay-policy',[],0)
                                 engine.start('hub',bundle)
                             last_members = material
                             next_renew = 0
@@ -582,6 +592,9 @@ def worker(root, network_state, axis, endpoint):
                             for src,dst,proto,port in db.execute('SELECT * FROM sc_grants'):
                                 if src in by_id and dst in by_id and proto in ('tcp', 'udp') and by_id[src]['owner']==by_id[dst]['owner']:
                                     rules.append((str(ipaddress.IPv4Interface(by_id[src]['address']).ip),str(ipaddress.IPv4Interface(by_id[dst]['address']).ip),proto,port))
+                            relay_enabled = os.environ.get('AXIS_SC_RELAY') == '1'
+                            if relay_enabled:
+                                relay_policy(network_state/'relay-policy',rules,time.monotonic()+TTL)
                             from sc_subnet import compile_entries
                             subnet_entries = compile_entries(db, by_id)
                             for r in db.execute('SELECT * FROM sc_devices WHERE legacy_role IS NULL AND revoked=0'):
@@ -600,6 +613,8 @@ def worker(root, network_state, axis, endpoint):
                                 cfg['config_version'] = previous[0]+1 if previous else 1
                                 if not retired and len(devices) > 17:
                                     db.execute('INSERT INTO sc_wan_issued VALUES(?,?,?)',(r['id'],cfg['config_version'],cfg['expires']))
+                                if relay_enabled:
+                                    cfg['relay'] = True
                                 cfg['policy_version'] = desired
                                 cfg['subnets'] = [] if retired else [e for e in subnet_entries if own in (e['consumer'], e['gateway'])]
                                 cfg['signature'] = base64.b64encode(key.sign(message('direct-lease',cfg))).decode()

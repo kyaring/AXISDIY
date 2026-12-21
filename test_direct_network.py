@@ -16,6 +16,10 @@ def exercise(axis,tmp,launch,run):
     # incoming traffic still requires an outbound conntrack flow.
     for i in (1,2):
         run('nft','-f','-',ns=f'nat{i}',data='add chain ip edge input { type filter hook input priority 0; policy drop; }\n')
+    fallback = os.environ.get('AXIS_SC_RELAY') == '1'
+    cut = 'table inet cut_peer { chain output { type filter hook output priority -20; policy accept; ip daddr 192.0.2.2 meta l4proto udp drop; }; }'
+    if fallback:
+        run('nft','-f','-',ns='mobile',data=cut+'\n')
     cert,key = tmp/'cert',tmp/'key'
     run('openssl','req','-x509','-newkey','rsa:2048','-nodes','-days','1','-subj','/CN=vps',
         '-addext','subjectAltName=IP:192.0.2.1','-keyout',key,'-out',cert)
@@ -84,6 +88,19 @@ while True:
     def probe(port=9000):
         code = f"import socket; s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.settimeout(1); s.sendto(b'direct-proof'*100,({addresses['home']!r},{port})); assert s.recv(2048)==b'direct-proof'*100"
         return sp.run(['ip','netns','exec','mobile',*py,'-c',code],stdout=sp.DEVNULL,stderr=sp.DEVNULL).returncode == 0
+    if fallback:
+        until(probe)
+        until(lambda: 'hub relay packets=' in (tmp/'hub/mesh.log').read_text())
+        until(probe)
+        grant('revoke',9000)
+        until(lambda: not probe())
+        grant('grant',9000)
+        until(probe)
+        run('nft','delete','table','inet','cut_peer',ns='mobile')
+        for node,peer in [('home','mobile'),('mobile','home')]:
+            pattern = re.compile(r'^'+re.escape(addresses[peer])+r' IPv4 .* ms direct$',re.M)
+            until(lambda: pattern.search((tmp/node/'network'/'mesh.log').read_text()))
+        print('Cold relay, revoke, regrant and authenticated direct recovery passed',flush=True)
     until(probe)
     assert not probe(9001)
     print('DIRECT allowed UDP and denied port passed',flush=True)
@@ -113,11 +130,15 @@ while True:
     run('ip','addr','del','192.0.2.9/24','dev','wan0',ns='nat2')
     until(probe)
     run('nft','-f','-',ns='mobile',data='table inet cut_peer { chain output { type filter hook output priority -20; policy accept; ip daddr 192.0.2.2 meta l4proto udp drop; }; }\n')
-    assert not probe()
-    assert not probe()
+    if fallback:
+        time.sleep(2)
+        until(probe)
+    else:
+        assert not probe()
+        assert not probe()
     run('nft','delete','table','inet','cut_peer',ns='mobile')
     until(probe)
-    print('Direct path failure did not fall back through S',flush=True)
+    print('Direct path restored',flush=True)
     # A compromised third member bypasses its own local ACL, then claims
     # mobile's authorized IP. The destination must reject by authenticated peer.
     third = processes['web']
