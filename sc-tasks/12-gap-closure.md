@@ -14,3 +14,9 @@
 | Web 与部署 | 两个角色视图有历史验收。设备曾通过数据库调整归属，产品没有经验证的在线迁移流程。租户名单元数据隔离、第三台异地设备和生产时钟持续同步仍待验证。HWSG 不在旧服务清理范围。 |
 
 复审入口为 test_sc_direct.py、test_scale_lab.py 和 test_direct_lab.py。复验使用临时状态目录和独立网络命名空间。运行中的发布版本见 DIRECT-REDEPLOY.md；仓库修订需单独安排上线。
+
+## 本轮验证
+
+功能提交 `4481630`。干净检出执行 26 项单测通过，双 NAT direct 回归和独立 namespace 子网 UDP 回归均退出 0。direct 回归检查了停止续租后的 UDP 和 ICMP 阻断、撤权及直连恢复。17 台带 hub 名单通过校验，第 18 台签署被拒。x86_64、aarch64 静态构建均成功，x86_64 能启动并报告能力版本。
+
+证据目录 `/opt/dev/worktrees/deva/audit-evidence.lNDdwq`。复核 `17.log`、`18.log`、`clean-run.log`、`subnet.log` 及对应退出码。原生引擎 SHA256 为 `2e3dbc522634b4735e49e2c0fd48605720133ca9505f9cabb5f65214f8362458`。旧的本地草稿 sc-tasks/9-review.md 仍由原作者保留，本文件为当前受版本控制的复审记录。

@@ -2,11 +2,9 @@
 
     python3 -B bench/coldstart_bench.py <state-dir> <peer-ip> <port> [runs]
 
-Measures, per run, the time from restarting the client service until the first
-byte actually crosses the overlay: the local process start, the lease/config
-fetch, the mesh interface appearing, and the first successful TCP connect to the
-peer's HTTP proof port. Requires root (systemctl) and an already enrolled state
-directory.
+Restarts the local axis-sc-c service and independently polls for a fresh config,
+the overlay interface, authenticated path logs and an HTTP 200 response.
+Run on a dedicated, already enrolled test host with service-management access.
 """
 import json
 import re
