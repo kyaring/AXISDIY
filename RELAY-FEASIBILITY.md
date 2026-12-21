@@ -17,3 +17,5 @@ unshare -Urnm python3 -B test_direct_lab.py "$ENGINE" "$NEW_DIRECT_DIR"
 ```
 
 开启中继的隔离测试在设备入网前阻断 C 到 C 的 UDP，验证业务回包、hub 接收计数、撤权和重新授权。解除阻断后等待两端分别报告认证直连，再抓取双向 C 到 C 加密数据包。随后再次中断已建立的直连并验证回包。关闭中继的测试要求相同的中断导致业务失败。原生策略单测直接编译发布所用的 C 代码，检查设备对许可、过期拒绝和共享限额。
+
+功能提交 c213452。29 项单测通过。证据目录 `/opt/dev/worktrees/deva/relay-evidence.hgsqR6`：recovery 和 default 的隔离实验均退出 0；roster-20、roster-50、roster-100 校验了三档名单。本轮没有进行百台并发中继业务压测，也没有更新生产服务。
