@@ -233,7 +233,11 @@ class Mesh:
             if os.getppid() != parent:
                 os._exit(1)
         self.output = (self.root/'mesh.log').open('ab', buffering=0)
-        self.proc = sp.Popen([self.axis,'--home',self.root,role,bundle],
+        env = os.environ.copy()
+        env.pop('AXIS_WAN_PROBE_FILE',None)
+        if role == 'join' and self.probe_file:
+            env['AXIS_WAN_PROBE_FILE'] = str(self.probe_file)
+        self.proc = sp.Popen([self.axis,'--home',self.root,role,bundle],env=env,
                              preexec_fn=lifetime, stdout=self.output, stderr=self.output)
 
 
@@ -260,6 +264,8 @@ class Client(Mesh):
                         os.close(owner)
         if not self.host_network:
             cleanup()
+        self.probe_file = None
+        self.probe_set = None
         self.cached_roster = None
         self.subnet_state = None
         self.subnet_proc = None
@@ -403,7 +409,16 @@ class Client(Mesh):
             if not self.cached_roster or self.cached_roster[0] != bundle_hash:
                 raise ValueError('missing authenticated roster')
             cfg['members'] = self.cached_roster[1]
+            peers = {addr for rule in cfg['rules'] for addr in rule[:2]}
+            for subnet in cfg.get('subnets', []):
+                peers.update((subnet['consumer'],subnet['gateway']))
+            peers.discard(self.own)
+            if self.probe_set != peers:
+                self.probe_file = self.root/'probe-peers'
+                write(self.probe_file,''.join(str(ipaddress.IPv4Address(addr))+'\n' for addr in sorted(peers)).encode())
+                self.probe_set = peers
         else:
+            self.probe_set = self.probe_file = None
             bundle_hash = hashlib.sha256(cfg['members'].encode()).hexdigest()
         if cfg.get('retired') or not cfg['members']:
             self.stop()

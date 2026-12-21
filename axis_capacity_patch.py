@@ -8,6 +8,10 @@ def capacity_changes():
         'mesh.h': [('LIMIT = 17, LEGACY = LIMIT + 1, SLOTS = 100',
                     'LIMIT = 100, LEGACY = 18, GROUP5 = 100, SLOTS = LIMIT + 1')],
         'lan.c': [('32 * LIMIT + 1','32 * (LEGACY - 1) + 1'), ('Peer peers[LIMIT]', 'Peer peers[LEGACY - 1]')],
+        'node.c': [
+            ('void node_tick(void) {', Path(__file__).with_name('axis_probe_set.inc').read_text() +
+             '\nvoid node_tick(void) {\n    update_probe_set();'),
+            ('if (links[i].known) {','if (links[i].known && (!probe_file || probe_enabled[i])) {')],
         'roster.h': [
             ('static OldBundle legacy;', 'static OldBundle legacy;\n' + compat),
             ('(group(p) ? SLOTS : LEGACY)', '(group(p) ? GROUP5 : wide(p) ? SLOTS : LEGACY)'),
