@@ -62,6 +62,29 @@ class LeaseTests(unittest.TestCase):
         self.client.stop.assert_called_once()
 
 
+class AdmissionTests(unittest.TestCase):
+    def test_direct_capacity_is_global_and_failed_enrollment_keeps_token(self):
+        from sc_web import Accounts, digest
+        with tempfile.TemporaryDirectory() as root:
+            store = Accounts(root)
+            store.signup('test', 'test-password-for-admission')
+            with store.transaction() as db:
+                db.execute("UPDATE sc_mode SET mode='direct'")
+            for index in range(18):
+                with store.transaction() as db:
+                    db.execute('INSERT INTO sc_tokens(owner,hash,expires) VALUES(?,?,?)',
+                               ('test',digest(str(index)),int(time.time())+300))
+                if index < 17:
+                    with store.transaction() as db:
+                        store._redeem(db,str(index),'node'+str(index),format(index,'064x'))
+            with self.assertRaisesRegex(ValueError, '17 active devices'), store.transaction() as db:
+                store._redeem(db,'17','extra',format(17,'064x'))
+            with store.transaction() as db:
+                self.assertEqual(db.execute('SELECT COUNT(*) FROM sc_devices').fetchone()[0],17)
+                self.assertIsNone(db.execute('SELECT consumed FROM sc_tokens WHERE hash=?',
+                                             (digest('17'),)).fetchone()[0])
+
+
 class InterfaceTests(unittest.TestCase):
     def test_selects_interface_by_own_address(self):
         from sc_direct import mesh_interface
@@ -83,7 +106,7 @@ class ACLTests(unittest.TestCase):
         self.assertIn('10.78.0.1 . 10.78.0.2 . udp . 9000 timeout 60s', rules)
         self.assertIn('iifname "axis1"', rules)
         self.assertNotIn('"axis*"', rules)
-        self.assertIn('ip protocol icmp icmp type echo-request counter accept', rules)
+        self.assertIn('@echo_pairs icmp type { echo-request, echo-reply } counter accept', rules)
         for line in rules.splitlines():
             if 'counter accept' in line and 'icmp' not in line:
                 self.assertIn('@grants_v2', line)

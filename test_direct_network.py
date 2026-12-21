@@ -144,6 +144,10 @@ while True:
     fault.unlink()
     until(probe)
     print('Endpoint ACL installation failure closes data plane and recovers',flush=True)
+    def echo_allowed():
+        return sp.run(['ip','netns','exec','mobile','ping','-c','1','-W','1',addresses['home']],
+                      stdout=sp.DEVNULL,stderr=sp.DEVNULL).returncode == 0
+    until(echo_allowed)
     # Stop renewal: established traffic must expire in kernel without relying on polling.
     for process in processes.values():
         process.send_signal(19)
@@ -152,6 +156,7 @@ while True:
         agent.wait(10)
         time.sleep(62)
         assert not probe()
+        assert not echo_allowed()
         print('Kernel lease expiry blocked flow with sync supervisors stopped',flush=True)
     finally:
         for process in processes.values():

@@ -16,7 +16,6 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey,
 from sc_identity import message, public_text
 from solo_enroll import write
 
-MEMBERS = 34  # verified roster ceiling; the engine reserves 100 slots
 TTL = 60
 RENEW = 10
 
@@ -144,7 +143,7 @@ def mesh_interface(own):
     return None
 
 
-def acl(rules, seconds, subnets=(), own=None, mesh=None):
+def acl(rules, seconds, subnets=(), own=None, mesh=None, existing=(), dedicated=False):
     # Kernel timeouts survive a stalled sync process. No conntrack bypass of lease.
     seconds = max(0, min(TTL, int(seconds)))
     lines = ['add table inet axis_direct', 'flush table inet axis_direct',
@@ -168,14 +167,22 @@ def acl(rules, seconds, subnets=(), own=None, mesh=None):
             for proto in ('tcp', 'udp'):
                 lines.append(prefix + f' ct direction original ip saddr . ip daddr . meta l4proto . {proto} dport @grants_v2 counter accept')
                 lines.append(prefix + f' ct state established ct direction reply ip daddr . ip saddr . meta l4proto . {proto} sport @grants_v2 counter accept')
-        # Peers with an authorized relationship may also exchange ICMP echo.
+        lines.append('add set inet axis_direct echo_pairs { type ipv4_addr . ipv4_addr; flags timeout; }')
+        lines.append('flush set inet axis_direct echo_pairs')
         for src, dst in sorted(pairs | {(dst, src) for src, dst in pairs}):
-            lines.append(f'add rule inet axis_direct input iifname "{iface}" ip saddr {src} ip daddr {dst} ip protocol icmp icmp type echo-request counter accept')
-            lines.append(f'add rule inet axis_direct output oifname "{iface}" ip saddr {src} ip daddr {dst} ip protocol icmp icmp type echo-request counter accept')
-            lines.append(f'add rule inet axis_direct input iifname "{iface}" ip saddr {dst} ip daddr {src} ip protocol icmp icmp type echo-reply counter accept')
-            lines.append(f'add rule inet axis_direct output oifname "{iface}" ip saddr {dst} ip daddr {src} ip protocol icmp icmp type echo-reply counter accept')
+            lines.append(f'add element inet axis_direct echo_pairs {{ {src} . {dst} timeout {seconds}s }}')
+        for chain, direction in (('input','iifname'), ('output','oifname')):
+            lines.append(f'add rule inet axis_direct {chain} {direction} "{iface}" ip saddr . ip daddr @echo_pairs icmp type {{ echo-request, echo-reply }} counter accept')
     from sc_subnet_runtime import firewall
-    lines.extend(firewall(subnets, own, mesh, seconds))
+    if subnets or dedicated:
+        lines.extend(firewall(subnets, own, mesh, seconds))
+    if own and not mesh:
+        import re
+        if any(not re.fullmatch(r'axis[0-9]+', name) for name in existing):
+            raise ValueError('unexpected AXIS interface name')
+        for chain, direction in (('input','iifname'), ('output','oifname'), ('forward','iifname'), ('forward','oifname')):
+            exclusions = ''.join(f' {direction} != "{name}"' for name in existing)
+            lines.append(f'add rule inet axis_direct {chain} {direction} "axis*"{exclusions} counter drop')
     if mesh or seconds:
         for chain, direction in (('input','iifname'), ('output','oifname'), ('forward','iifname'), ('forward','oifname')):
             lines.append(f'add rule inet axis_direct {chain} {direction} "{iface}" counter drop')
@@ -197,9 +204,6 @@ class Mesh:
         self.proc = None
         self.state = None
         self.output = None
-        # Hub relay fallback is opt-in: hubs start with it, clients only when the
-        # signed lease allowed it for this roster.
-        self.relay = False
 
     def cli(self, *args):
         return sp.check_output([self.axis, '--home', self.root, *map(str,args)],
@@ -221,37 +225,59 @@ class Mesh:
 
     def start(self, role, bundle):
         self.stop()
+        if role == 'join':
+            acl([],0,own=self.own,existing=self.existing,dedicated=not self.host_network)
         parent = os.getpid()
         def lifetime():
             ctypes.CDLL(None).prctl(1, signal.SIGTERM, 0, 0, 0)
             if os.getppid() != parent:
                 os._exit(1)
         self.output = (self.root/'mesh.log').open('ab', buffering=0)
-        env = dict(os.environ, AXIS_RELAY_FALLBACK='1' if self.relay else '0')
         self.proc = sp.Popen([self.axis,'--home',self.root,role,bundle],
-                             preexec_fn=lifetime, stdout=self.output, stderr=self.output, env=env)
+                             preexec_fn=lifetime, stdout=self.output, stderr=self.output)
 
 
 class Client(Mesh):
     def __init__(self, root, axis, address, fingerprint, registered_card=None):
         super().__init__(root,axis)
         from sc_subnet_runtime import cleanup
-        cleanup()
+        try:
+            self.host_network = os.path.samefile("/proc/self/ns/net", "/proc/1/ns/net")
+        except PermissionError:
+            # An unprivileged user namespace can prove ownership of its netns.
+            import fcntl
+            self.host_network = True
+            with open("/proc/self/ns/net", "rb", buffering=0) as net:
+                try:
+                    owner = fcntl.ioctl(net.fileno(), 0xb701)
+                except OSError:
+                    pass
+                else:
+                    try:
+                        self.host_network = (os.fstat(owner).st_ino != os.stat("/proc/self/ns/user").st_ino
+                                             or Path("/proc/self/uid_map").read_text().split() == ["0","0","4294967295"])
+                    finally:
+                        os.close(owner)
+        if not self.host_network:
+            cleanup()
         self.subnet_state = None
         self.subnet_proc = None
-        settings = ('net.ipv4.ip_forward','net.ipv4.conf.all.rp_filter')
-        snapshot = self.root/'subnet-sysctls.json'
-        if not snapshot.exists():
-            write(snapshot,json.dumps({k:sp.check_output(['sysctl','-n',k],text=True).strip() for k in settings}).encode())
-        self.subnet_sysctls = json.loads(snapshot.read_text())
-        if set(self.subnet_sysctls) != set(settings) or any(v not in ('0','1','2') for v in self.subnet_sysctls.values()):
-            raise ValueError('invalid saved namespace settings')
+        self.subnet_sysctls = {}
+        if not self.host_network:
+            settings = ('net.ipv4.ip_forward','net.ipv4.conf.all.rp_filter')
+            snapshot = self.root/'subnet-sysctls.json'
+            if not snapshot.exists():
+                write(snapshot,json.dumps({k:sp.check_output(['sysctl','-n',k],text=True).strip() for k in settings}).encode())
+            self.subnet_sysctls = json.loads(snapshot.read_text())
+            if set(self.subnet_sysctls) != set(settings) or any(v not in ('0','1','2') for v in self.subnet_sysctls.values()):
+                raise ValueError('invalid saved namespace settings')
         self.protected = []
         self.fingerprint = fingerprint
         own = str(ipaddress.IPv4Interface(address).ip)
         if mesh_interface(own):
             raise ValueError('direct virtual address already in use')
         self.own = own
+        self.existing = [x["ifname"] for x in json.loads(sp.check_output(["ip","-j","link"])) if x["ifname"].startswith("axis")]
         cardpath = self.root/'member.card'
         if not cardpath.exists():
             if registered_card:
@@ -300,11 +326,11 @@ class Client(Mesh):
         # Mesh private file is only valid after that exact node-id check above.
         self.lease_id = None
         self.deadline = 0
-        acl([],0)
+        acl([],0,own=self.own,existing=self.existing,dedicated=not self.host_network)
 
     def stop(self):
         try:
-            acl([],0,own=getattr(self,'own',None))
+            acl([],0,own=self.own,mesh=mesh_interface(self.own),existing=self.existing,dedicated=not self.host_network)
         finally:
             try:
                 proc = getattr(self,'subnet_proc',None)
@@ -317,12 +343,14 @@ class Client(Mesh):
                         proc.wait()
                 self.subnet_proc = None
                 from sc_subnet_runtime import cleanup
-                cleanup()
+                if not self.host_network:
+                    cleanup()
                 for k,v in getattr(self,'subnet_sysctls',{}).items():
                     sp.run(['sysctl','-qw',k+'='+v],check=True,timeout=5)
                 self.subnet_state = None
             finally:
                 super().stop()
+                acl([],0)
 
     def apply(self, config):
         try:
@@ -380,7 +408,6 @@ class Client(Mesh):
             for name in ('members.pq','admin.pub'):
                 write(bundle/name,base64.b64decode(cfg['members'] if name=='members.pq' else cfg['admin'],validate=True))
             self.cli('verify',bundle)
-            self.relay = bool(cfg.get('relay'))
             self.start('join',bundle)
             for _ in range(100):
                 if self.proc.poll() is not None:
@@ -393,6 +420,8 @@ class Client(Mesh):
                 raise OSError('direct interface unavailable')
         from sc_subnet_runtime import normalized, install
         entries = normalized(cfg.get('subnets', []), self.own, self.protected)
+        if entries and self.host_network:
+            raise ValueError("subnet routing requires a dedicated network namespace")
         mesh = mesh_interface(self.own)
         if not mesh:
             raise OSError('direct interface unavailable')
@@ -401,12 +430,13 @@ class Client(Mesh):
         helper_state = self.root/'subnet-lease.json'
         write(helper_state,json.dumps(dict(entries=entries,own=self.own,mesh=mesh,deadline=self.deadline)).encode())
         if self.subnet_state != entries or (entries and (not self.subnet_proc or self.subnet_proc.poll() is not None)):
-            acl([],0,own=self.own)
+            acl([],0,own=self.own,mesh=mesh,dedicated=not self.host_network)
             if self.subnet_proc and self.subnet_proc.poll() is None:
                 self.subnet_proc.terminate()
                 self.subnet_proc.wait(5)
             self.subnet_proc = None
-            cleanup()
+            if not self.host_network:
+                cleanup()
             if entries:
                 with (self.root/'subnet.log').open('ab',buffering=0) as log:
                     self.subnet_proc = sp.Popen([sys.executable,'-c',
@@ -427,7 +457,7 @@ class Client(Mesh):
                 for k,v in self.subnet_sysctls.items():
                     sp.run(['sysctl','-qw',k+'='+v],check=True,timeout=5)
             self.subnet_state = entries
-        acl(cfg['rules'],min(remaining, cfg['expires']-time.time()), entries, self.own, mesh)
+        acl(cfg['rules'],min(remaining, cfg['expires']-time.time()), entries, self.own, mesh,dedicated=not self.host_network)
 
 
 def worker(root, network_state, axis, endpoint):
@@ -476,8 +506,8 @@ def worker(root, network_state, axis, endpoint):
                             engine.stop()
                             bundle_data = ('','')
                             if len(devices) >= 2:
-                                if len(devices) > MEMBERS:
-                                    raise ValueError(f'WAN Mesh limit is {MEMBERS} members')
+                                if len(devices) > 17:
+                                    raise ValueError('upstream WAN Mesh limit is 17 members')
                                 cards = []
                                 for r in devices:
                                     path = network_state/f"card-{r['id']}.json"
@@ -498,7 +528,6 @@ def worker(root, network_state, axis, endpoint):
                                 bundle = network_state/f'bundle-{serial}'
                                 engine.cli('sign',bundle,*cards,'--hub',hubcard,'--version',serial)
                                 bundle_data = tuple(base64.b64encode((bundle/name).read_bytes()).decode() for name in ('members.pq','admin.pub'))
-                                engine.relay = True
                                 engine.start('hub',bundle)
                             last_members = material
                             next_renew = 0
@@ -526,7 +555,6 @@ def worker(root, network_state, axis, endpoint):
                                 cfg = dict(mode='direct',recipient=r['fingerprint'],issued=now,expires=now+TTL,signer=public_text(key),
                                            members='' if retired else bundle_data[0],admin=bundle_data[1],
                                            rules=[x for x in rules if own in x[:2]],retired=retired,
-                                           relay=True,
                                            tcp_candidates=[(str(ipaddress.IPv4Interface(d['address']).ip), c['ip'], c['port'], c['expires'])
                                                            for d in devices if d['owner']==r['owner'] and d['id']!=r['id']
                                                            for c in db.execute('SELECT * FROM sc_tcp_candidates WHERE device=? AND expires>?',(d['id'],now))])

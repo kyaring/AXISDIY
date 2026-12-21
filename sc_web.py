@@ -157,6 +157,11 @@ class Accounts(Registry):
             AND consumed IS NULL AND withdrawn IS NULL""", (digest(token), now)).fetchone()
         if not row:
             raise PermissionError
+        if db.execute("SELECT mode FROM sc_mode").fetchone()[0] == 'direct':
+            known = db.execute("SELECT 1 FROM sc_devices WHERE fingerprint=?", (fingerprint,)).fetchone()
+            active = db.execute("SELECT COUNT(*) FROM sc_devices WHERE legacy_role IS NULL AND revoked=0 AND id NOT IN (SELECT device FROM sc_retired)").fetchone()[0]
+            if not known and active >= 17:
+                raise ValueError('WAN Mesh supports 17 active devices')
         device = self.register(db, row['owner'], name, fingerprint)
         db.execute('UPDATE sc_tokens SET consumed=? WHERE id=?', (now, row['id']))
         return device
