@@ -1,4 +1,4 @@
-当前 S/C 发行状态及审核结论见 [复审记录](sc-tasks/12-gap-closure.md)。以下 M1 三节点记录为历史部署。
+S/C 的 WAN 设备档位、升级条件和实测范围见 [容量说明](SCALE.md)。先前的审核结论见 [复审记录](sc-tasks/12-gap-closure.md)。以下 M1 三节点记录为历史部署。
 
 # AXIS 组网管理计划书
 
