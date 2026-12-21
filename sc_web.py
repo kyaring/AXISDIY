@@ -10,6 +10,9 @@ import sqlite3
 import ssl
 import time
 import threading
+import weakref
+from contextlib import contextmanager
+import fcntl
 from http.server import HTTPServer
 from socketserver import ThreadingMixIn
 from urllib.parse import parse_qs
@@ -50,8 +53,24 @@ def set_capacity(db, tier):
 
 
 class Accounts(Registry):
+    @contextmanager
+    def transaction(self):
+        # Web workers and the coordinator are separate processes. Queue
+        # writers before BEGIN IMMEDIATE instead of contending via busy retries.
+        with self.path.with_suffix('.writer.lock').open('ab') as lock:
+            fcntl.flock(lock,fcntl.LOCK_EX)
+            with super().transaction() as db:
+                yield db
+
     def __init__(self, root):
         super().__init__(root)
+        # Keep the WAL open across short request connections. FULL commit
+        # durability stays enabled; readers can inspect state during renewals.
+        self._wal = sqlite3.connect(self.path,timeout=15,check_same_thread=False)
+        weakref.finalize(self,self._wal.close)
+        with self.path.with_suffix('.writer.lock').open('ab') as lock:
+            fcntl.flock(lock,fcntl.LOCK_EX)
+            self._wal.execute('PRAGMA journal_mode=WAL').fetchone()
         with self.transaction() as db:
             schema(db)
             db.execute('CREATE TABLE IF NOT EXISTS sc_capacity(id INTEGER PRIMARY KEY, tier INTEGER NOT NULL, agent_until INTEGER NOT NULL)')

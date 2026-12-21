@@ -130,6 +130,34 @@ class AdmissionTests(unittest.TestCase):
                     self.assertEqual(active_count(db),tier)
 
 
+    def test_delayed_ack_requires_live_issued_version_for_current_policy(self):
+        import hashlib
+        from sc_web import Accounts
+        from sc_identity import signed
+        key = Ed25519PrivateKey.generate()
+        fingerprint = hashlib.sha256(base64.b64decode(public_text(key))).hexdigest()
+        with tempfile.TemporaryDirectory() as root:
+            store = Accounts(root)
+            store.signup('test','test-password-for-admission')
+            with store.transaction() as db:
+                device = store.register(db,'test','sample',fingerprint)['id']
+                db.execute('INSERT INTO sc_configs VALUES(?,5,?)',(device,'{}'))
+                db.execute('INSERT INTO sc_direct_status VALUES(?,2,?,?)',(device,int(time.time())+60,'pending'))
+                db.execute('INSERT INTO sc_material(device,card) VALUES(?,?)',(device,'test'))
+                now = int(time.time())
+                db.executemany('INSERT INTO sc_wan_issued VALUES(?,?,?)',
+                               [(device,1,now+60),(device,2,now-1),(device,3,now+60)])
+            def ack(version):
+                fields = signed(key,'ack',device=device,version=version,challenge=store.challenge())
+                return store.prove('ack',fields)['confirmed']
+            for version in (1,2,4,6):
+                self.assertFalse(ack(version))
+            self.assertTrue(ack(5))
+            self.assertTrue(ack(3))
+            with store.transaction() as db:
+                self.assertEqual(db.execute('SELECT applied FROM sc_material').fetchone()[0],5)
+
+
 class InterfaceTests(unittest.TestCase):
     def test_selects_interface_by_own_address(self):
         from sc_direct import mesh_interface
