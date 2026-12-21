@@ -52,3 +52,14 @@
 - 引擎：`/opt/dev/axis-evidence/switch-check/engine12/axis-mesh`，SHA256 `32dde3f74ceeffa5ed3a821bcc39e03532c509f4f57382a54df73f8c6284dc04`
 - direct 回归：`/opt/dev/axis-evidence/gap-closure/direct-lab-relay/`，退出码 0（中继关闭时行为不变）
 - 中继实验（未通过）：`/opt/dev/axis-evidence/gap-closure/relay-01/`，`result.txt` 记录 `probe_ok=False`
+
+
+## 第二次尝试（2026-12-21 晚）
+
+按用户决定继续改数据面：让会话端点不再依赖直连候选。
+
+- 已改：`node.c` 收到对端公告（boot 变化）时，`install()` 的 reset 参数由 1 改为 0，避免把 peer 会话端点置空；端点始终保留在本地 loopback 桥，帧经 hub 中继后由对端解密。
+- 结果：仍然失败，且现象更明确——`tun reads 1/2` 正常、`no key` 计数出现、`initiations sent 1`，但 **`keys installed 0`**，说明对端没有回应握手；两端都没有任何 UDP 出站（`tx 0 pkts`），因为中继模式下直连 socket 本就不发。
+- 结论：只改端点还不够，`axis-tun` 在 relay 模式下不发数据报（依赖 hub 通道承载），而 hub 通道在 direct 模式进程里没有挂上「把 peer 加密帧送进 hub 流」的旁路。要打通需要让 `axis-tun` 与引擎共享一条本地套接字，把加密后的数据报交给 `node.c` 的 F 帧路径；这是一处新的进程间通道，不是参数级改动。
+
+因此本轮不再继续加深改动，`RELAY-FEASIBILITY.md` 与 `test_relay_lab.py` 保留了失败复现，供后续实现时作为验收脚本。
