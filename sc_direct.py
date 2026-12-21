@@ -16,6 +16,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey,
 from sc_identity import message, public_text
 from solo_enroll import write
 
+MEMBERS = 34  # verified roster ceiling; the engine reserves 100 slots
 TTL = 60
 RENEW = 10
 
@@ -475,8 +476,8 @@ def worker(root, network_state, axis, endpoint):
                             engine.stop()
                             bundle_data = ('','')
                             if len(devices) >= 2:
-                                if len(devices) > 17:
-                                    raise ValueError('upstream WAN Mesh limit is 17 members')
+                                if len(devices) > MEMBERS:
+                                    raise ValueError(f'WAN Mesh limit is {MEMBERS} members')
                                 cards = []
                                 for r in devices:
                                     path = network_state/f"card-{r['id']}.json"
