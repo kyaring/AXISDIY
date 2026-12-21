@@ -9,6 +9,9 @@ import secrets
 import sqlite3
 import ssl
 import time
+import threading
+from http.server import HTTPServer
+from socketserver import ThreadingMixIn
 from urllib.parse import parse_qs
 
 from cryptography.exceptions import InvalidSignature
@@ -16,7 +19,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from sc_identity import message
 from sc_network import schema, change
 from control import Registry
-from management import Handler, Server, digest
+from management import Handler, digest
 from html import escape
 import sc_views as view
 
@@ -25,11 +28,37 @@ def password_hash(password, salt):
     return hashlib.scrypt(password.encode(), salt=salt, n=16384, r=8, p=1)
 
 
+ACTIVE_DEVICES = "legacy_role IS NULL AND revoked=0 AND id NOT IN (SELECT device FROM sc_retired)"
+
+
+class CapacityError(ValueError):
+    """An authenticated enrollment cannot be admitted to the current WAN."""
+
+
+def capacity(db):
+    return db.execute('SELECT tier FROM sc_capacity WHERE id=1').fetchone()[0]
+
+
+def active_count(db):
+    return db.execute('SELECT COUNT(*) FROM sc_devices WHERE ' + ACTIVE_DEVICES).fetchone()[0]
+
+
+def set_capacity(db, tier):
+    if tier not in (20,50,100) or active_count(db) > tier:
+        raise ValueError('capacity below current usage or unsupported tier')
+    db.execute('UPDATE sc_capacity SET tier=? WHERE id=1',(tier,))
+
+
 class Accounts(Registry):
     def __init__(self, root):
         super().__init__(root)
         with self.transaction() as db:
             schema(db)
+            db.execute('CREATE TABLE IF NOT EXISTS sc_capacity(id INTEGER PRIMARY KEY, tier INTEGER NOT NULL, agent_until INTEGER NOT NULL)')
+            db.execute('INSERT OR IGNORE INTO sc_capacity VALUES(1,?,0)',(17 if active_count(db) else 20,))
+            db.execute("CREATE TABLE IF NOT EXISTS sc_wan_issued(device INTEGER,version INTEGER,expires INTEGER,PRIMARY KEY(device,version))")
+            db.execute("CREATE TABLE IF NOT EXISTS sc_wan_roster(id INTEGER PRIMARY KEY, digest TEXT, members TEXT)")
+            db.execute('CREATE TABLE IF NOT EXISTS sc_wan_clients(device INTEGER PRIMARY KEY, wide INTEGER NOT NULL)')
             import sc_subnet
             sc_subnet.schema(db)
             db.execute("""CREATE TABLE IF NOT EXISTS sc_accounts(
@@ -54,12 +83,20 @@ class Accounts(Registry):
         fields = dict(fields)
         signature = base64.b64decode(fields.pop('signature'), validate=True)
         required = {'token', 'name'} if operation == 'enroll' else {'device'}
+        if operation == 'sync' and 'cached_roster' in fields:
+            if not isinstance(fields['cached_roster'],str) or not re.fullmatch('[0-9a-f]{64}',fields['cached_roster']):
+                raise ValueError
+            required.add('cached_roster')
         if operation == 'material':
             required.add('card')
         if operation == 'ack':
             required.add('version')
         if operation == 'subnet':
             required.add('prefix')
+        if operation in ('sync','enroll') and 'wan_capacity' in fields:
+            if type(fields['wan_capacity']) is not int or fields['wan_capacity'] not in (17,100):
+                raise ValueError
+            required.add('wan_capacity')
         if set(fields) != required | {'challenge', 'public_key'}:
             raise ValueError
         nonce = fields['challenge']
@@ -78,11 +115,13 @@ class Accounts(Registry):
             if not db.execute('INSERT OR IGNORE INTO sc_proofs VALUES(?,?)', (nonce,int(expiry))).rowcount:
                 raise PermissionError
             if operation == 'enroll':
-                return self._redeem(db, fields['token'], fields['name'], fingerprint)
+                return self._redeem(db, fields['token'], fields['name'], fingerprint, fields.get('wan_capacity') == 100)
             device = db.execute("SELECT * FROM sc_devices WHERE fingerprint=? AND (revoked=0 OR id IN (SELECT device FROM sc_retired)) AND legacy_role IS NULL",
                                 (fingerprint,)).fetchone()
             if not device or fields['device'] not in (None, device['id']):
                 raise PermissionError
+            if operation == 'sync':
+                db.execute('INSERT OR REPLACE INTO sc_wan_clients VALUES(?,?)',(device['id'],fields.get('wan_capacity') == 100))
             if operation == 'tcp-observe':
                 if observed is None or device['revoked'] or db.execute('SELECT mode FROM sc_mode WHERE id=1').fetchone()[0] != 'direct' or db.execute('SELECT 1 FROM sc_retired WHERE device=?',(device['id'],)).fetchone():
                     raise PermissionError
@@ -131,15 +170,30 @@ class Accounts(Registry):
                     db.execute('UPDATE sc_material SET card=?, pair=NULL, applied=NULL WHERE device=?',(card,device['id']))
                     db.execute('UPDATE sc_policy SET desired=desired+1')
             if operation == 'ack':
-                if type(fields['version']) is not int or not cfg or fields['version'] != cfg[0]:
+                version = fields['version']
+                if type(version) is not int or not cfg:
                     return {'confirmed':False}
-                db.execute('UPDATE sc_material SET applied=? WHERE device=?',(cfg[0],device['id']))
+                if version != cfg[0]:
+                    # At scale, a renewal can be issued while an ACK is queued.
+                    # Only accept a still-live version for this policy epoch.
+                    live = db.execute('SELECT 1 FROM sc_wan_issued i JOIN sc_direct_status s ON i.device=s.device WHERE i.device=? AND i.version=? AND i.version>=s.required AND i.expires>?',(device['id'],version,int(time.time()))).fetchone()
+                    if not live:
+                        return {'confirmed':False}
+                db.execute('UPDATE sc_material SET applied=MAX(COALESCE(applied,0),?) WHERE device=?',(version,device['id']))
                 return {'confirmed':True}
             mode = db.execute('SELECT mode FROM sc_mode WHERE id=1').fetchone()[0]
             material = db.execute('SELECT card FROM sc_material WHERE device=?', (device['id'],)).fetchone()
+            config = json.loads(cfg[1]) if cfg else {}
+            extra = {}
+            ref = config.get('roster_digest')
+            if ref and fields.get('cached_roster') != ref:
+                row = db.execute('SELECT members FROM sc_wan_roster WHERE id=1 AND digest=?',(ref,)).fetchone()
+                if row is None:
+                    raise ValueError('missing signed roster')
+                extra['roster'] = row[0]
             return dict(device=dict(device),network_protocol=2 if mode == 'direct' else 1,version=cfg[0] if cfg else 0,
                         material_card=material[0] if mode == 'direct' and material else None,
-                        config=json.loads(cfg[1]) if cfg else {})
+                        config=config, **extra)
 
     def signup(self, owner, password, role='user'):
         if not re.fullmatch(r'[a-zA-Z0-9_-]{1,64}', owner) or not 16 <= len(password) <= 256:
@@ -151,7 +205,7 @@ class Accounts(Registry):
             db.execute('INSERT INTO sc_networks VALUES(?,?)', (owner, '10.78.0.0/16'))
             db.execute('INSERT INTO sc_accounts VALUES(?,?,?,?)', (owner, salt, verifier, role))
 
-    def _redeem(self, db, token, name, fingerprint):
+    def _redeem(self, db, token, name, fingerprint, wide=False):
         now = int(time.time())
         row = db.execute("""SELECT id,owner FROM sc_tokens WHERE hash=? AND expires>?
             AND consumed IS NULL AND withdrawn IS NULL""", (digest(token), now)).fetchone()
@@ -159,10 +213,18 @@ class Accounts(Registry):
             raise PermissionError
         if db.execute("SELECT mode FROM sc_mode").fetchone()[0] == 'direct':
             known = db.execute("SELECT 1 FROM sc_devices WHERE fingerprint=?", (fingerprint,)).fetchone()
-            active = db.execute("SELECT COUNT(*) FROM sc_devices WHERE legacy_role IS NULL AND revoked=0 AND id NOT IN (SELECT device FROM sc_retired)").fetchone()[0]
-            if not known and active >= 17:
-                raise ValueError('WAN Mesh supports 17 active devices')
+            used = active_count(db)
+            tier = capacity(db)
+            if not known and used >= tier:
+                raise CapacityError(f'WAN Mesh supports {tier} active devices')
+            if not known and used >= 17:
+                ready = db.execute('SELECT agent_until FROM sc_capacity WHERE id=1').fetchone()[0] > now
+                old = db.execute('SELECT 1 FROM sc_devices WHERE ' + ACTIVE_DEVICES +
+                                 ' AND id NOT IN (SELECT device FROM sc_wan_clients WHERE wide=1) LIMIT 1').fetchone()
+                if not wide or old or not ready:
+                    raise CapacityError('upgrade the hub and all active clients before expanding beyond 17 devices')
         device = self.register(db, row['owner'], name, fingerprint)
+        db.execute('INSERT OR REPLACE INTO sc_wan_clients VALUES(?,?)',(device['id'],wide))
         db.execute('UPDATE sc_tokens SET consumed=? WHERE id=?', (now, row['id']))
         return device
 
@@ -209,6 +271,10 @@ class Console(Handler):
             return session
 
     def do_GET(self):
+        with self.server.web_lock:
+            self._get()
+
+    def _get(self):
         if self.path in ('/', '/login', '/signup', '/admin/login'):
             return self.page(200, view.auth(self.path))
         with self.server.store.transaction() as db:
@@ -224,6 +290,8 @@ class Console(Handler):
                     return self.json_page(200, users)
                 status = [dict(r) for r in db.execute('SELECT d.id,d.owner,d.name,d.address,d.revoked,c.version AS desired,m.applied FROM sc_devices d LEFT JOIN sc_configs c ON c.device=d.id LEFT JOIN sc_material m ON m.device=d.id WHERE legacy_role IS NULL')]
                 body = view.admin(db, users, status, lambda *args: self.form(s,*args))
+                if db.execute('SELECT mode FROM sc_mode').fetchone()[0] == 'direct':
+                    body += f'<p>WAN 设备容量 {active_count(db)} / {capacity(db)}</p>'
                 body += view.subnets(db, owner, lambda *args: self.form(s,*args), administrator=True)
                 return self.page(200, '<output role="status">'+s.pop('feedback','')+'</output>'+body)
             if self.path == '/devices':
@@ -245,6 +313,12 @@ class Console(Handler):
             self.page(404, '页面不存在')
 
     def do_POST(self):
+        if self.path.startswith('/api/'):
+            return self._post()
+        with self.server.web_lock:
+            return self._post()
+
+    def _post(self):
         try:
             size = int(self.headers.get('Content-Length', '0'))
             if not 0 < size <= 16384:
@@ -256,9 +330,11 @@ class Console(Handler):
                 if self.headers.get_content_type() != 'application/json' or not isinstance(fields,dict):
                     raise ValueError
                 if self.path == '/api/challenge':
-                    return self.json_page(200, {'challenge':store.challenge()})
+                    return self.json_page(200, {'challenge':store.challenge(),'wan_capacity':100})
                 operation = self.path.split('/')[-1]
                 result = store.prove(operation, fields, self.client_address if operation == 'tcp-observe' else None)
+                if self.headers.get('X-Axis-Next-Challenge') == '1':
+                    result['next_challenge'] = store.challenge()
                 return self.json_page(201 if operation == 'enroll' else 200, result)
             if self.headers.get_content_type() != 'application/x-www-form-urlencoded':
                 raise ValueError
@@ -331,10 +407,44 @@ class Console(Handler):
                     '<button data-copy="command">复制启动命令</button>')+'<output role="status"></output><a href="/devices">返回设备列表</a>')
             s['feedback'] = {'/admin/subnet-approve':'子网已批准，等待端侧确认','/admin/subnet-revoke':'子网已撤销，等待端侧确认或租约到期','/subnet-grant':'子网授权已提交','/subnet-revoke':'子网授权已撤销','/withdraw':'token 已撤回','/admin/grant':'已提交授权','/admin/revoke':'已撤销授权','/admin/retire':'已提交设备撤销'}[self.path]
             self.page(303, '', [('Location','/admin' if self.path.startswith('/admin/') else '/devices')])
+        except CapacityError as error:
+            self.json_page(409, {'error':str(error)})
         except PermissionError:
             self.page(403, '权限不足或凭据失效')
         except (ValueError, TypeError, AttributeError, KeyError, sqlite3.IntegrityError):
             self.page(400, '输入无效')
+
+
+class ConsoleServer(ThreadingMixIn, HTTPServer):
+    request_queue_size = 128
+
+    def __init__(self, *args):
+        self.slots = threading.BoundedSemaphore(12)
+        self.web_lock = threading.Lock()
+        super().__init__(*args)
+
+    def process_request(self, request, address):
+        self.slots.acquire()
+        try:
+            super().process_request(request,address)
+        except BaseException:
+            self.slots.release()
+            raise
+
+    def process_request_thread(self, request, address):
+        try:
+            super().process_request_thread(request,address)
+        finally:
+            self.slots.release()
+
+    def finish_request(self, request, address):
+        request.settimeout(10)
+        try:
+            tls = self.context.wrap_socket(request,server_side=True)
+        except OSError:
+            return
+        with tls:
+            super().finish_request(tls,address)
 
 
 def serve(args):
@@ -344,7 +454,7 @@ def serve(args):
     password = os.environ.pop('AXIS_ADMIN_PASSWORD', '')
     if not initialized:
         store.signup('admin', password, 'admin')
-    with Server((args.bind,args.port), Console) as server:
+    with ConsoleServer((args.bind,args.port), Console) as server:
         from sc_origin import SERVER, origin
         address = args.public_origin or SERVER or origin(f'https://{args.bind}:{server.server_port}')
         server.join_command = 'axis-client up' + (' --mode direct' if args.mode == 'direct' else '') + ('' if SERVER == address else ' --server '+address) + ' --token'

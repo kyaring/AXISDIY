@@ -60,7 +60,7 @@ def transform(name, text):
     if (local_id < 0)
         hub_frame''')
     text = replace(text, 'void wan(const Policy *p,', Path(__file__).with_name('axis_peer_tcp.inc').read_text() + '\nvoid wan(const Policy *p,')
-    text = replace(text, 'slots = server ? CONNECTIONS : 1;', 'slots = CONNECTIONS;')
+    text = replace(text, 'slots = server ? CONNECTIONS : 1;', 'slots = server ? CONNECTIONS : getenv("AXIS_PEER_TCP_PORT") ? p->count + 1 : 1;')
     text = replace(text, '        node_init();', '        node_init();\n        peer_init();')
     # Bind the server sockets on the wildcard address inside the isolated network
     # namespace. The signed hub address remains the authenticated identity; pasta

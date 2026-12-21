@@ -48,6 +48,9 @@ def patch(root):
             ("    relay = only;", '    CHECK(!only, "direct-only build rejects relay-only");\n    relay = 0;'),
         ],
     }
+    from axis_capacity_patch import capacity_changes
+    for name, edits in capacity_changes().items():
+        changes.setdefault(name, []).extend(edits)
     from axis_peer_tcp import transform
     changes["transport.h"] = []
     pending = []
@@ -68,5 +71,6 @@ def patch(root):
 
 HASHES = {"main.c": '7697ba32bec9e3b245cb850147b445d21b3bcefe9b1f88262936c268f97b56ec', 'node.c': 'e85cb463bc89b21d8e4db360ec68ba614c72d56ebea026aeb918b38d48d7e267', 'hub.c': '273ecf107cf550aa3dbc09fc5d1ad178385847fc3ff2ffe2c29f04fd1da64894', 'transport.c': 'a58f8c5d72118eed6476c7aab7f1b52f6eba85543711255de853f1d654797048'}
 HASHES["transport.h"] = "c86f8f2b77fcd7cebad8b0cd6dad5a225a4fd7843e9b99b2f1a4eeb56607d166"
+HASHES.update({'mesh.h': '4f6a7d5e631d8034c88f4226da8c4c93a13a9c1f045b855042dada77bab928b9', 'roster.h': '281517a4965ffecd994146eb4a17b5750c02318eec723a98f11696650ca2d927', 'lan.c': '7fe076f15733368f814ac0e6e8af040f223dff9046551448c7896143b5db7d0f'})
 if __name__ == "__main__":
     patch(sys.argv[1])

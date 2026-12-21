@@ -182,15 +182,21 @@ def main():
     parser.add_argument('--sc', action='store_true', help='serve the S/C registration and device console')
     parser.add_argument('--sc-agent',action='store_true')
     parser.add_argument('--mode',choices=['legacy','direct'],default='legacy')
+    parser.add_argument('--wan-capacity',type=int,choices=(20,50,100))
     parser.add_argument('--axis',type=Path)
     parser.add_argument('--network-state',type=Path)
     parser.add_argument('--endpoint')
     from sc_origin import origin
     parser.add_argument('--public-origin',type=origin)
     args = parser.parse_args()
+    if args.wan_capacity is not None and not (args.sc and args.mode == 'direct'):
+        parser.error('--wan-capacity requires --sc --mode direct')
     if args.sc or args.sc_agent:
         from sc_web import Accounts
         with Accounts(args.root).transaction() as db:
+            if args.wan_capacity is not None:
+                from sc_web import set_capacity
+                set_capacity(db,args.wan_capacity)
             current = db.execute('SELECT mode FROM sc_mode WHERE id=1').fetchone()[0]
             if current != args.mode:
                 if db.execute('SELECT 1 FROM sc_material LIMIT 1').fetchone():

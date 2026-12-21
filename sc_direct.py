@@ -260,6 +260,7 @@ class Client(Mesh):
                         os.close(owner)
         if not self.host_network:
             cleanup()
+        self.cached_roster = None
         self.subnet_state = None
         self.subnet_proc = None
         self.subnet_sysctls = {}
@@ -397,7 +398,13 @@ class Client(Mesh):
                     rows.append(f'{ipaddress.IPv4Address(overlay)} {ipaddress.IPv4Address(outer)} {int(port)}')
             write(candidates, ('\n'.join(rows)+'\n').encode() if rows else b'')
             os.environ['AXIS_PEER_TCP_AUTO_FILE'] = str(candidates)
-        bundle_hash = hashlib.sha256(cfg['members'].encode()).hexdigest()
+        bundle_hash = cfg.get('roster_digest')
+        if bundle_hash:
+            if not self.cached_roster or self.cached_roster[0] != bundle_hash:
+                raise ValueError('missing authenticated roster')
+            cfg['members'] = self.cached_roster[1]
+        else:
+            bundle_hash = hashlib.sha256(cfg['members'].encode()).hexdigest()
         if cfg.get('retired') or not cfg['members']:
             self.stop()
             return
@@ -462,10 +469,12 @@ class Client(Mesh):
 
 def worker(root, network_state, axis, endpoint):
     import fcntl
-    from sc_web import Accounts
+    from sc_web import Accounts, capacity
     store = Accounts(root)
     network_state = Path(network_state).resolve()
     engine = Mesh(network_state,axis)
+    cap = sp.run([engine.axis,'--wan-capacity'],capture_output=True,timeout=5)
+    wide = cap.returncode == 0 and cap.stdout.strip() == b'100'
     import socket
     host = endpoint.rsplit(':',1)[0] if endpoint.count(':') == 1 else endpoint.strip('[]')
     with store.transaction() as db:
@@ -481,6 +490,7 @@ def worker(root, network_state, axis, endpoint):
         hubcard = network_state/'hub.card'
         write(hubcard,engine.cli('hub-init',host))
         last_members = None
+        roster_digest = None
         bundle_data = ('','')
         next_renew = 0
         compiled_policy = None
@@ -490,6 +500,8 @@ def worker(root, network_state, axis, endpoint):
             while True:
                 try:
                     with store.transaction() as db:
+                        db.execute('UPDATE sc_capacity SET agent_until=? WHERE id=1',
+                                   (int(time.time())+30 if wide else 0,))
                         devices = list(db.execute('SELECT d.*,m.card FROM sc_devices d JOIN sc_material m ON m.device=d.id WHERE d.legacy_role IS NULL AND d.revoked=0 AND d.id NOT IN (SELECT device FROM sc_retired) ORDER BY d.id'))
                         material = [(r['id'],r['card']) for r in devices]
                         desired, applied = db.execute('SELECT desired,applied FROM sc_policy').fetchone()
@@ -506,8 +518,8 @@ def worker(root, network_state, axis, endpoint):
                             engine.stop()
                             bundle_data = ('','')
                             if len(devices) >= 2:
-                                if len(devices) > 17:
-                                    raise ValueError('upstream WAN Mesh limit is 17 members')
+                                if len(devices) > capacity(db) or (len(devices) > 17 and not wide):
+                                    raise ValueError('WAN engine or deployment capacity exceeded')
                                 cards = []
                                 for r in devices:
                                     path = network_state/f"card-{r['id']}.json"
@@ -528,6 +540,10 @@ def worker(root, network_state, axis, endpoint):
                                 bundle = network_state/f'bundle-{serial}'
                                 engine.cli('sign',bundle,*cards,'--hub',hubcard,'--version',serial)
                                 bundle_data = tuple(base64.b64encode((bundle/name).read_bytes()).decode() for name in ('members.pq','admin.pub'))
+                                if len(devices) > 17:
+                                    roster_digest = hashlib.sha256(bundle_data[0].encode()).hexdigest()
+                                    db.execute('INSERT OR REPLACE INTO sc_wan_roster VALUES(1,?,?)',
+                                               (roster_digest,bundle_data[0]))
                                 engine.start('hub',bundle)
                             last_members = material
                             next_renew = 0
@@ -542,6 +558,10 @@ def worker(root, network_state, axis, endpoint):
                                 db.execute('UPDATE sc_policy SET applied=desired')
                                 db.execute('UPDATE sc_devices SET revoked=1 WHERE id IN (SELECT device FROM sc_retired)')
                         if now >= next_renew or desired != compiled_policy:
+                            if desired != compiled_policy:
+                                db.execute('DELETE FROM sc_wan_issued')
+                            else:
+                                db.execute('DELETE FROM sc_wan_issued WHERE expires<=?',(now,))
                             rules = []
                             by_id = {r['id']:r for r in devices}
                             for src,dst,proto,port in db.execute('SELECT * FROM sc_grants'):
@@ -558,8 +578,13 @@ def worker(root, network_state, axis, endpoint):
                                            tcp_candidates=[(str(ipaddress.IPv4Interface(d['address']).ip), c['ip'], c['port'], c['expires'])
                                                            for d in devices if d['owner']==r['owner'] and d['id']!=r['id']
                                                            for c in db.execute('SELECT * FROM sc_tcp_candidates WHERE device=? AND expires>?',(d['id'],now))])
+                                if not retired and len(devices) > 17:
+                                    cfg['members'] = ''
+                                    cfg['roster_digest'] = roster_digest
                                 previous = db.execute('SELECT version FROM sc_configs WHERE device=?',(r['id'],)).fetchone()
                                 cfg['config_version'] = previous[0]+1 if previous else 1
+                                if not retired and len(devices) > 17:
+                                    db.execute('INSERT INTO sc_wan_issued VALUES(?,?,?)',(r['id'],cfg['config_version'],cfg['expires']))
                                 cfg['policy_version'] = desired
                                 cfg['subnets'] = [] if retired else [e for e in subnet_entries if own in (e['consumer'], e['gateway'])]
                                 cfg['signature'] = base64.b64encode(key.sign(message('direct-lease',cfg))).decode()

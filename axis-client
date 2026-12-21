@@ -3,6 +3,7 @@
 import argparse
 import fcntl
 import getpass
+import hashlib
 import http.client
 import json
 import os
@@ -82,8 +83,10 @@ def up(opt, command_lock):
                 except BaseException:
                     sock.close()
                     raise
-            conn.request('POST','/api/'+route,json.dumps(fields),{'Content-Type':'application/json'})
+            conn.request('POST','/api/'+route,json.dumps(fields),{'Content-Type':'application/json','X-Axis-Next-Challenge':'1'})
             response = conn.getresponse()
+            if response.status == 409 and route == 'enroll':
+                raise ValueError(json.loads(response.read()).get('error','device capacity conflict'))
             if response.status == 403:
                 raise PermissionError('device or token rejected')
             if response.status >= 500:
@@ -94,8 +97,37 @@ def up(opt, command_lock):
         finally:
             conn.close()
 
+    wide = False
+    if opt.axis and opt.mode == 'direct':
+        capability = subprocess.run([opt.axis,'--wan-capacity'],capture_output=True,timeout=5)
+        wide = capability.returncode == 0 and capability.stdout.strip() == b'100'
+
+    next_challenge = None
     def prove(route, **fields):
-        return post(route,signed(key,route,challenge=post('challenge',{})['challenge'],**fields))
+        nonlocal next_challenge
+        cached = next_challenge is not None
+        challenge = next_challenge or post('challenge',{})
+        next_challenge = None
+        if int(challenge['challenge'].split('.')[0]) <= time.time()+1:
+            challenge = post('challenge',{})
+        if route in ('enroll','sync') and challenge.get('wan_capacity') == 100:
+            fields['wan_capacity'] = 100 if wide else 17
+            if route == 'sync' and wide and engine and engine.cached_roster:
+                fields['cached_roster'] = engine.cached_roster[0]
+        try:
+            result = post(route,signed(key,route,challenge=challenge['challenge'],**fields))
+        except PermissionError:
+            if not cached:
+                raise
+            challenge = post('challenge',{})
+            if challenge.get('wan_capacity') != 100:
+                fields.pop('wan_capacity',None)
+                fields.pop('cached_roster',None)
+            result = post(route,signed(key,route,challenge=challenge['challenge'],**fields))
+        nonce = result.pop('next_challenge',None)
+        if nonce:
+            next_challenge = {'challenge':nonce,'wan_capacity':challenge.get('wan_capacity')}
+        return result
 
     if opt.mode == 'direct':
         from sc_direct import configure_tcp
@@ -160,6 +192,12 @@ def up(opt, command_lock):
                     raise ValueError('configuration version rollback')
                 if previous.get('version') == version and previous['config'] != result['config']:
                     raise ValueError('configuration changed without a version increment')
+                roster = result.pop('roster',None)
+                if roster is not None:
+                    ref = hashlib.sha256(roster.encode()).hexdigest()
+                    if ref != result['config'].get('roster_digest') or not engine:
+                        raise ValueError('roster digest mismatch')
+                    engine.cached_roster = (ref,roster)
                 current = dict(result,server=server,public_key=public_text(key))
                 if current != previous:
                     save(binding,json.dumps(current).encode())

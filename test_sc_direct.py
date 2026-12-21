@@ -70,6 +70,7 @@ class AdmissionTests(unittest.TestCase):
             store.signup('test', 'test-password-for-admission')
             with store.transaction() as db:
                 db.execute("UPDATE sc_mode SET mode='direct'")
+                db.execute('UPDATE sc_capacity SET tier=17')
             for index in range(18):
                 with store.transaction() as db:
                     db.execute('INSERT INTO sc_tokens(owner,hash,expires) VALUES(?,?,?)',
@@ -83,6 +84,50 @@ class AdmissionTests(unittest.TestCase):
                 self.assertEqual(db.execute('SELECT COUNT(*) FROM sc_devices').fetchone()[0],17)
                 self.assertIsNone(db.execute('SELECT consumed FROM sc_tokens WHERE hash=?',
                                              (digest('17'),)).fetchone()[0])
+
+
+    def test_all_wan_tiers_and_concurrent_last_slot(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from sc_web import Accounts, active_count, capacity, digest, set_capacity
+        for tier in (20,50,100):
+            with self.subTest(tier=tier), tempfile.TemporaryDirectory() as root:
+                store = Accounts(root)
+                store.signup('test','test-password-for-admission')
+                with store.transaction() as db:
+                    self.assertEqual(capacity(db),20)
+                    set_capacity(db,tier)
+                    db.execute("UPDATE sc_mode SET mode='direct'")
+                    db.execute('UPDATE sc_capacity SET agent_until=?',(int(time.time())+60,))
+                    for i in range(tier+1):
+                        db.execute('INSERT INTO sc_tokens(owner,hash,expires) VALUES(?,?,?)',
+                                   ('test',digest(str(i)),int(time.time())+300))
+                    for i in range(tier-1):
+                        store._redeem(db,str(i),'node'+str(i),format(i,'064x'),True)
+                    db.execute('UPDATE sc_wan_clients SET wide=0 WHERE device=1')
+                    with self.assertRaisesRegex(ValueError,'upgrade'):
+                        store._redeem(db,str(tier),'extra',format(tier,'064x'),True)
+                    db.execute('UPDATE sc_wan_clients SET wide=1 WHERE device=1')
+                def claim(index):
+                    try:
+                        with store.transaction() as db:
+                            store._redeem(db,str(index),'node'+str(index),format(index,'064x'),True)
+                        return True
+                    except ValueError as error:
+                        self.assertIn('active devices',str(error))
+                        return False
+                with ThreadPoolExecutor(2) as pool:
+                    winners = list(pool.map(claim,(tier-1,tier)))
+                self.assertEqual(sum(winners),1)
+                with store.transaction() as db:
+                    self.assertEqual(active_count(db),tier)
+                    if tier > 20:
+                        with self.assertRaises(ValueError):
+                            set_capacity(db,20)
+                    db.execute('INSERT INTO sc_retired VALUES(1)')
+                self.assertTrue(claim(tier-1+winners.index(False)))
+                with Accounts(root).transaction() as db:
+                    self.assertEqual(capacity(db),tier)
+                    self.assertEqual(active_count(db),tier)
 
 
 class InterfaceTests(unittest.TestCase):
