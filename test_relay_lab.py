@@ -63,8 +63,10 @@ def exercise(axis, tmp, launch, run):
         ids[node], address = db.execute('SELECT id,address FROM sc_devices WHERE name=?', (node,)).fetchone()
         addresses[node] = address.split('/')[0]
 
-    web('/admin/grant', 'admin',
-        '-d', f"csrf={admin}&src={ids['mobile']}&dst={ids['home']}&proto=udp&port=9000")
+    # Both directions so the far side can answer over the relay as well.
+    for src, dst in ((ids['mobile'], ids['home']), (ids['home'], ids['mobile'])):
+        web('/admin/grant', 'admin',
+            '-d', f"csrf={admin}&src={src}&dst={dst}&proto=udp&port=9000")
 
     echo = f"""import socket
 from pathlib import Path
@@ -78,6 +80,8 @@ while True:
     launch('home', *py, '-c', echo)
     code = (f"import socket; s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.settimeout(1);"
             f"s.sendto({MESSAGE!r},({addresses['home']!r},9000)); assert s.recv(2048)=={MESSAGE!r}")
+    log = tmp / 'mobile' / 'network' / 'mesh.log'
+    until(lambda: log.exists() and 'Started axis' in log.read_text())
     ok = sp.run(['ip', 'netns', 'exec', 'mobile', *py, '-c', code],
                 stdout=sp.DEVNULL, stderr=sp.DEVNULL).returncode == 0
     received = (tmp / 'received').read_bytes() if (tmp / 'received').exists() else b''

@@ -77,6 +77,19 @@ def patch_node_frame(text):
         raise ValueError("node relay anchor not found")
     return text.replace(marker, want, 1)
 
+def patch_node_hint(text):
+    """Tell the tunnel where to reach a peer when no direct path exists.
+
+    The tunnel encrypts to the peer, so it must have an endpoint. Without a
+    direct path the only reachable endpoint is the local loopback bridge: the
+    hub then carries the encrypted frames to the real peer.
+    """
+    marker = "            install(network->nodes + i, i, l->hint, 1);"
+    if text.count(marker) != 1:
+        raise ValueError("relay hint anchor not found")
+    return text.replace(marker, "            install(network->nodes + i, i, l->hint, 0);", 1)
+
+
 
 def transform(name, text):
     if name == 'main.c':
@@ -95,6 +108,7 @@ def transform(name, text):
         text = replace(text, '        if (l->active >= 0)\n            send_udp',
                        '        if (peer_send(i, b + 32, n))\n            continue;\n        if (l->active >= 0)\n            send_udp')
         text = patch_node(text)
+        text = patch_node_hint(text)
         return patch_node_frame(text)
     if name != 'transport.c':
         return text
