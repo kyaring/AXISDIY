@@ -67,3 +67,9 @@ WJY C 与 OCI Web、S agent、测试 C 已分段重启至 b0b6f77。旧库就地
 验收：两台设备心跳分别在 3 秒和 1 秒内，rx/tx 计数已在真实链路上增长；10.78.0.2 的 SSH 与 18081 回包正常（源 10.78.0.1）；公网登录页 HTTP 200 且 TLS 校验通过。回切定时器已解除，旧程序保存在 `/opt/axis-release-b0b6f77`。
 
 时间同步：OCI 原无任何 NTP 客户端，与 WJY 相差约 35 秒。已从 Debian 13 官方源安装 chrony 4.6.1-3+deb13u2 并 enable，接入 4 个公共 NTP 源，`NTPSynchronized=yes`，系统时间偏差约 12 微秒，与 WJY 相差 1 秒内。安装前已核对：OCI 仅有 `table inet axis_direct`（policy accept，output 只对 axis0 做 drop），不存在阻断 NTP 的全局规则，也没有 iptables；主机无 RTC。WJY 的 systemd-timesyncd 已启用。
+
+## 线上升级至 ca3996b（流量累计修正）
+
+两端已升级至 ca3996b，引擎 SHA256 `541178af8ad433e51548876d02081911e615b290c6831b9d6a9c2482b43d11e8`。修复点：Mesh 接口重建后统计计数归零，原先用 MAX 保留最大值会让流量永久卡住；改为「设备累计总量 + 校正基准」，计数变小视为接口重建并累加。
+
+实测 12 秒窗口内两台设备流量单调增长：wjy-c 156378→191739 字节，oci-proof-c 798835→897243 字节。回切定时器已解除，旧版本保存在 `/opt/axis-release-ca3996b` 的 `old-*`。
