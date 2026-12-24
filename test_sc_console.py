@@ -156,6 +156,24 @@ class DeviceStateTests(unittest.TestCase):
             self.assertEqual(tuple(row), ('admin', 'capacity', '50'))
 
 
+class WalReclaimTests(unittest.TestCase):
+    def test_console_leaves_no_idle_connection_holding_the_wal(self):
+        import sqlite3
+        directory, account = store()
+        self.addCleanup(directory.cleanup)
+        with account.transaction() as db:
+            db.execute("INSERT INTO sc_capacity(id,tier,agent_until) VALUES(1,20,0) ON CONFLICT(id) DO UPDATE SET tier=20")
+        # 没有常驻连接时，TRUNCATE checkpoint 必须能把 WAL 收缩回零
+        db = sqlite3.connect(account.path, timeout=15)
+        try:
+            busy, log, checkpointed = db.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone()
+            self.assertEqual(busy, 0)
+        finally:
+            db.close()
+        wal = account.path.with_name(account.path.name + '-wal')
+        self.assertLessEqual(wal.stat().st_size if wal.exists() else 0, 4096)
+
+
 class ReleaseBundleTests(unittest.TestCase):
     def test_every_server_module_ships_in_the_zipapp(self):
         import subprocess, sys, zipfile

@@ -10,8 +10,7 @@ import sqlite3
 import ssl
 import time
 import threading
-import weakref
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import fcntl
 from http.server import HTTPServer
 from socketserver import ThreadingMixIn
@@ -65,13 +64,15 @@ class Accounts(Registry):
 
     def __init__(self, root):
         super().__init__(root)
-        # Keep the WAL open across short request connections. FULL commit
-        # durability stays enabled; readers can inspect state during renewals.
-        self._wal = sqlite3.connect(self.path,timeout=15,check_same_thread=False)
-        weakref.finalize(self,self._wal.close)
         with self.path.with_suffix('.writer.lock').open('ab') as lock:
             fcntl.flock(lock,fcntl.LOCK_EX)
-            self._wal.execute('PRAGMA journal_mode=WAL').fetchone()
+            # Request connections are short lived; set the mode once here so the
+            # registered WAL file is reused instead of rewritten per process.
+            with closing(sqlite3.connect(self.path,timeout=15)) as setup:
+                setup.execute('PRAGMA journal_mode=WAL').fetchone()
+                # Leave no idle connection behind: an open handle blocks the
+                # truncating checkpoint and lets the WAL grow without bound.
+                setup.execute('PRAGMA journal_size_limit=8388608')
         with self.transaction() as db:
             schema(db)
             db.execute('CREATE TABLE IF NOT EXISTS sc_capacity(id INTEGER PRIMARY KEY, tier INTEGER NOT NULL, agent_until INTEGER NOT NULL)')
