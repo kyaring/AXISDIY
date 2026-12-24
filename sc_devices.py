@@ -41,15 +41,22 @@ def usage(value):
     return f'{value:.1f} TB'
 
 
+def accumulate(old, reported):
+    """Mesh counters restart at zero when the interface is recreated."""
+    value = max(0, int(reported or 0))
+    return old + value if value < old else value
+
+
 def touch(db, device, rx=0, tx=0):
     """Every authenticated sync proves the device is alive.
 
     Counters arrive as cumulative totals, so keep the latest value: a replay
     of the same total must not inflate usage.
     """
-    db.execute('UPDATE sc_devices SET last_seen=?, '
-               'rx_bytes=MAX(COALESCE(rx_bytes,0),?), tx_bytes=MAX(COALESCE(tx_bytes,0),?) WHERE id=?',
-               (int(time.time()), max(0, int(rx or 0)), max(0, int(tx or 0)), device['id']))
+    row = db.execute('SELECT rx_bytes,tx_bytes FROM sc_devices WHERE id=?', (device['id'],)).fetchone()
+    old_rx, old_tx = (row[0] or 0, row[1] or 0) if row else (0, 0)
+    db.execute('UPDATE sc_devices SET last_seen=?,rx_bytes=?,tx_bytes=? WHERE id=?',
+               (int(time.time()), accumulate(old_rx, rx), accumulate(old_tx, tx), device['id']))
 
 
 def grant_summary(db, ids):

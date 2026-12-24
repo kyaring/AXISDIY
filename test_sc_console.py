@@ -41,6 +41,17 @@ class DeviceStateTests(unittest.TestCase):
             sc_devices.touch(db, row, 1200, 800)
             row = dict(db.execute('SELECT * FROM sc_devices WHERE id=?', (device,)).fetchone())
             self.assertEqual((row['rx_bytes'], row['tx_bytes']), (1200, 800))
+            # 接口重建后计数器归零：旧总量必须保留并继续累加，而不是被 0 或小值覆盖
+            sc_devices.touch(db, row, 0, 0)
+            row = dict(db.execute('SELECT * FROM sc_devices WHERE id=?', (device,)).fetchone())
+            self.assertEqual((row['rx_bytes'], row['tx_bytes']), (1200, 800))
+            sc_devices.touch(db, row, 300, 100)
+            row = dict(db.execute('SELECT * FROM sc_devices WHERE id=?', (device,)).fetchone())
+            self.assertEqual((row['rx_bytes'], row['tx_bytes']), (1500, 900))
+            # 同进程继续增长则直接取新值
+            sc_devices.touch(db, row, 1900, 1300)
+            row = dict(db.execute('SELECT * FROM sc_devices WHERE id=?', (device,)).fetchone())
+            self.assertEqual((row['rx_bytes'], row['tx_bytes']), (1900, 1300))
             self.assertEqual(sc_devices.seen(dict(row, last_seen=int(time.time()) - 7200)), '2 小时前')
         self.assertEqual(sc_devices.usage(1536), '1.5 KB')
 
