@@ -115,5 +115,16 @@ class DeviceStateTests(unittest.TestCase):
             self.assertEqual(tuple(row), ('admin', 'capacity', '50'))
 
 
+class ReleaseBundleTests(unittest.TestCase):
+    def test_every_server_module_ships_in_the_zipapp(self):
+        import subprocess, sys, zipfile
+        with tempfile.TemporaryDirectory() as out:
+            subprocess.run([sys.executable,'-B','sc-release.py',out],check=True,capture_output=True)
+            for role in ('server','client'):
+                names = zipfile.ZipFile(Path(out)/('axis-'+role)).namelist()
+                self.assertIn('sc_devices.py', names, role)
+                self.assertIn('sc_identity.py', names, role)
+
+
 if __name__ == '__main__':
     unittest.main()
