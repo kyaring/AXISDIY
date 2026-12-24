@@ -99,6 +99,9 @@ def run(root, lifecycle=False):
                 assert action in detail, action
             did = device['id']
             assert request('/device-rename',dict(id=did,name='hijack',csrf=cb),b)[0]==403
+            # 管理员也不得越权改名别人的设备；移除走管理员专用入口并留痕
+            assert request('/device-rename',dict(id=did,name='admin-renamed',csrf=csrf(admin)),admin)[0]==403
+            assert request('/device-retire',dict(id=did,csrf=cb),b)[0]==403
             assert request('/device-rename',dict(id=did,name='书房',csrf=ca),a)[0]==303
             assert '书房' in request('/devices',cookie=a)[1]
             beat = proof('sync',device=did,rx_bytes=4096,tx_bytes=2048)

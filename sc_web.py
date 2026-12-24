@@ -493,10 +493,19 @@ class Console(Handler):
                         revoked.append(target)
                 elif self.path in ('/device-rename', '/device-retire'):
                     target = int(fields.get('id', '0'))
+                    administrator = db.execute('SELECT role FROM sc_accounts WHERE owner=?', (owner,)).fetchone()[0] == 'admin'
+                    holder = db.execute('SELECT owner FROM sc_devices WHERE id=?', (target,)).fetchone()
+                    if not holder:
+                        raise PermissionError
+                    # 管理员轮换的是设备，不是账户边界：越权改名或移除会直接波及别人账户的数据面。
+                    if holder[0] != owner and not (administrator and self.path == '/device-retire'):
+                        raise PermissionError
                     if self.path == '/device-rename':
                         sc_devices.rename(db, owner, target, fields.get('name'))
                     else:
-                        sc_devices.retire(db, target, owner)
+                        sc_devices.retire(db, target, None if administrator and holder[0] != owner else owner)
+                        if holder[0] != owner:
+                            sc_devices.audit(db, owner, '移除设备', f'{holder[0]}/{target}')
                 elif self.path == '/tokens':
                     token = secrets.token_urlsafe(32)
                     db.execute('INSERT INTO sc_tokens(owner,hash,expires) VALUES(?,?,?)',
