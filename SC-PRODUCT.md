@@ -10,7 +10,7 @@ C 是独立 Linux 客户端。自部署使用 `axis-client up --server URL --tok
 
 见[实施卡与复现入口](sc-tasks/README.md)。
 
-新增显式 `--mode direct`（卡8）：S 只做签名配置和 Mesh 会合协调；C-C UDP 打洞，端侧认证来源与端口 ACL、60秒签名租约、10秒续期。直连不可用不回退中继。默认 legacy 数据面仍保留。构建和独立部署见 [direct 模式](AXIS-DIRECT-UPSTREAM.md)，能力边界与测试见[卡8](sc-tasks/8.md)。
+新增显式 `--mode direct`（卡8）：S 只做签名配置和 Mesh 会合协调；C-C UDP 打洞，端侧认证来源与端口 ACL、60秒签名租约、10秒续期。直连不可用时可由 S 侧中继兜底：`AXIS_SC_RELAY=1` 显式开启，默认关闭，仅承载小流量，隔离双 NAT 已验收，见 [中继部署与验收](RELAY-FEASIBILITY.md)。默认 legacy 数据面仍保留。构建和独立部署见 [direct 模式](AXIS-DIRECT-UPSTREAM.md)，能力边界与测试见[卡8](sc-tasks/8.md)。
 
 ## 显式 TCP 候选与 TCP 业务
 
