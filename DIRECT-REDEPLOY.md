@@ -66,4 +66,4 @@ WJY C 与 OCI Web、S agent、测试 C 已分段重启至 b0b6f77。旧库就地
 
 验收：两台设备心跳分别在 3 秒和 1 秒内，rx/tx 计数已在真实链路上增长；10.78.0.2 的 SSH 与 18081 回包正常（源 10.78.0.1）；公网登录页 HTTP 200 且 TLS 校验通过。回切定时器已解除，旧程序保存在 `/opt/axis-release-b0b6f77`。
 
-已知问题：OCI 未安装任何 NTP 客户端（无 systemd-timesyncd、chrony、ntpd），`System clock synchronized: no`，与 WJY 相差约 35 秒。WJY 的 timesyncd 已启用。修复需在 OCI 安装 chrony，涉及新增软件包，未执行。
+时间同步：OCI 原无任何 NTP 客户端，与 WJY 相差约 35 秒。已从 Debian 13 官方源安装 chrony 4.6.1-3+deb13u2 并 enable，接入 4 个公共 NTP 源，`NTPSynchronized=yes`，系统时间偏差约 12 微秒，与 WJY 相差 1 秒内。安装前已核对：OCI 仅有 `table inet axis_direct`（policy accept，output 只对 axis0 做 drop），不存在阻断 NTP 的全局规则，也没有 iptables；主机无 RTC。WJY 的 systemd-timesyncd 已启用。
