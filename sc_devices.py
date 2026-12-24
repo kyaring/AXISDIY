@@ -105,8 +105,14 @@ def reset_password(db, owner, password_hash, salt):
         raise ValueError('unknown account')
 
 
+AUDIT_KEEP = 2000
+
+
 def audit(db, actor, action, detail):
+    """Administrator actions are kept in a bounded ring so the table cannot grow forever."""
     db.execute('CREATE TABLE IF NOT EXISTS sc_audit(id INTEGER PRIMARY KEY, at INTEGER NOT NULL, '
                'actor TEXT NOT NULL, action TEXT NOT NULL, detail TEXT NOT NULL)')
     db.execute('INSERT INTO sc_audit(at,actor,action,detail) VALUES(?,?,?,?)',
                (int(time.time()), actor, action, detail))
+    db.execute('DELETE FROM sc_audit WHERE id <= (SELECT id FROM sc_audit ORDER BY id DESC LIMIT 1 OFFSET ?)',
+               (AUDIT_KEEP,))

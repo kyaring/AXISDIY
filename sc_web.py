@@ -307,6 +307,7 @@ class Console(Handler):
         self.wfile.write(data)
 
     def current(self):
+        """Validate the session cookie without opening a nested transaction."""
         from http.cookies import SimpleCookie, CookieError
         cookie = SimpleCookie()
         try:
@@ -315,8 +316,21 @@ class Console(Handler):
             return
         key = cookie.get('__Host-axis')
         session = self.server.sessions.get(key.value) if key else None
-        if session and session['expires'] > time.monotonic():
-            return session
+        if not session or session['expires'] <= time.monotonic():
+            return
+        return session
+
+    def account(self, db):
+        """Account state for the live session, read inside the caller's transaction."""
+        session = self.current()
+        if not session:
+            return None, None
+        row = db.execute('SELECT role,disabled FROM sc_accounts WHERE owner=?', (session['user'],)).fetchone()
+        if not row or row['disabled']:
+            self.server.sessions.pop(next((k for k, v in self.server.sessions.items() if v is session), ''), None)
+            return None, None
+        session['admin'] = row['role'] == 'admin'
+        return session, row
 
     def do_GET(self):
         with self.server.web_lock:
@@ -326,7 +340,7 @@ class Console(Handler):
         if self.path in ('/', '/login', '/signup', '/admin/login'):
             return self.page(200, view.auth(self.path))
         with self.server.store.transaction() as db:
-            s = self.current()
+            s, account = self.account(db)
             if not s:
                 return self.page(401, '请登录')
             owner = s['user']
@@ -413,6 +427,7 @@ class Console(Handler):
                 session, headers = self.session(owner, True)
                 session['admin'] = account['role'] == 'admin'
                 return self.page(303, '', headers + [('Location', '/admin' if account['role']=='admin' else '/devices')])
+            revoked = []
             s = self.current()
             if not s or not hmac.compare_digest(fields.get('csrf','').encode(), s['csrf'].encode()):
                 raise PermissionError
@@ -424,6 +439,8 @@ class Console(Handler):
                     ('Set-Cookie','__Host-axis=; Max-Age=0; Path=/; Secure; HttpOnly; SameSite=Strict')])
             owner = s['user']
             with store.transaction() as db:
+                if not self.account(db)[0]:
+                    raise PermissionError
                 if self.path in ('/admin/subnet-approve','/admin/subnet-revoke'):
                     import sc_subnet
                     administrator = db.execute('SELECT role FROM sc_accounts WHERE owner=?',(owner,)).fetchone()[0] == 'admin'
@@ -461,15 +478,19 @@ class Console(Handler):
                         salt = secrets.token_bytes(16)
                         sc_devices.reset_password(db, target, password_hash(new, salt), salt)
                         sc_devices.audit(db, owner, '重置密码', target)
+                        revoked.append(target)
                     elif target == owner and self.path == '/admin/disable':
                         raise ValueError
                     elif self.path in ('/admin/disable', '/admin/enable'):
                         sc_devices.set_disabled(db, target, self.path == '/admin/disable')
                         sc_devices.audit(db, owner, '禁用账户' if self.path == '/admin/disable' else '启用账户', target)
+                        if self.path == '/admin/disable':
+                            revoked.append(target)
                     else:
                         role = fields.get('role', '')
                         sc_devices.set_role(db, target, role)
                         sc_devices.audit(db, owner, '设为管理员' if role == 'admin' else '降为普通用户', target)
+                        revoked.append(target)
                 elif self.path in ('/device-rename', '/device-retire'):
                     target = int(fields.get('id', '0'))
                     if self.path == '/device-rename':
@@ -492,6 +513,8 @@ class Console(Handler):
                     '<button data-copy="token">复制 token</button>')+view.section('连接设备',
                     f'<label>在设备上运行以下命令，然后按提示输入 token<input id="command" readonly size="72" value="{escape(self.server.join_command)}"></label>'
                     '<button data-copy="command">复制启动命令</button>')+'<output role="status"></output><a href="/devices">返回设备列表</a>')
+            for name in revoked:
+                self.server.drop_sessions(name)
             s['feedback'] = {'/admin/subnet-approve':'子网已批准，等待端侧确认','/admin/subnet-revoke':'子网已撤销，等待端侧确认或租约到期','/subnet-grant':'子网授权已提交','/subnet-revoke':'子网授权已撤销','/withdraw':'token 已撤回','/admin/grant':'已提交授权','/admin/revoke':'已撤销授权','/admin/retire':'已提交设备撤销','/device-rename':'设备名称已更新','/device-retire':'设备已移除，相关授权同步撤销','/admin/capacity':'档位已更新','/admin/disable':'账户已禁用','/admin/enable':'账户已启用','/admin/role':'角色已更新','/admin/password':'密码已重置'}[self.path]
             self.page(303, '', [('Location','/admin' if self.path.startswith('/admin/') else '/devices')])
         except CapacityError as error:
@@ -503,6 +526,11 @@ class Console(Handler):
 
 
 class ConsoleServer(ThreadingMixIn, HTTPServer):
+    def drop_sessions(self, user):
+        for key, session in list(self.sessions.items()):
+            if session['user'] == user:
+                self.sessions.pop(key, None)
+
     request_queue_size = 128
 
     def __init__(self, *args):

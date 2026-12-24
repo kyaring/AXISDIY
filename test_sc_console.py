@@ -117,6 +117,17 @@ class DeviceStateTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 set_capacity(db, 20)
 
+    def test_audit_table_stays_bounded(self):
+        directory, account = store()
+        self.addCleanup(directory.cleanup)
+        with account.transaction() as db:
+            for index in range(sc_devices.AUDIT_KEEP + 25):
+                sc_devices.audit(db, 'admin', 'noop', str(index))
+            total = db.execute('SELECT COUNT(*) FROM sc_audit').fetchone()[0]
+            self.assertLessEqual(total, sc_devices.AUDIT_KEEP)
+            latest = db.execute('SELECT detail FROM sc_audit ORDER BY id DESC LIMIT 1').fetchone()[0]
+            self.assertEqual(latest, str(sc_devices.AUDIT_KEEP + 24))
+
     def test_audit_records_administrator_actions(self):
         directory, account = store()
         self.addCleanup(directory.cleanup)

@@ -118,6 +118,8 @@ def run(root, lifecycle=False):
                 assert db.execute('SELECT COUNT(*) FROM sc_audit').fetchone()[0]>=1
             assert request('/admin/disable',dict(owner='bob',csrf=csrf(admin)),admin)[0]==303
             assert request('/login',dict(user='bob',password=password))[0]==403
+            assert request('/devices',cookie=cb)[0]==401
+            # 禁用必须立刻踢掉已登录会话，而不是等会话自然过期
             assert request('/admin/enable',dict(owner='bob',csrf=csrf(admin)),admin)[0]==303
             assert request('/login',dict(user='bob',password=password))[0]==303
             assert request('/device-retire',dict(id=did,csrf=ca),a)[0]==303
