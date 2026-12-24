@@ -92,3 +92,17 @@ WJY C 与 OCI Web、S agent、测试 C 已分段重启至 b0b6f77。旧库就地
 - 设备改名与用户自助移除原先只按设备 ID 匹配，管理员可改他人设备名称，用户可移除他人账户的设备。现在改名严格限本人；移除保留「本人自助」与「管理员走 /admin/retire 并留痕」两条路径。
 
 排查中同时确认的既有行为：禁用与降级后在线会话立即失效（e1dff44 修复生效）、畸形输入返回 400 而非 500、越权返回 403/404 不泄露设备存在性。
+
+## 线上升级至 a12e0bd（WAL 回收）
+
+两端升级至 a12e0bd，引擎 SHA256 `e220701d0d6d00ee4884ae255ad6fe655c82005124b6cb80eac25a15f34e090c`。
+
+根因：`Accounts` 初始化时建立了一个 `check_same_thread=False` 的常驻连接 `_wal`，只用于设置一次 journal_mode 后再也没有使用，也从不关闭。SQLite 对 WAL 做 TRUNCATE checkpoint 要求没有活跃连接，这条常驻句柄一直把 WAL 顶在约 4 MB，checkpoint 无法回收。
+
+修复：`journal_mode` 与 `journal_size_limit=8 MiB` 改由一次性连接设置后立即关闭，不再保留句柄。单测 `WalReclaimTests` 断言 `wal_checkpoint(TRUNCATE)` 的 busy 为 0 且 WAL 收缩到页大小以内。
+
+上线后 OCI 的 `control.db-wal` 已完全回收，数据完好（3 账户、2 设备、1 条容量、2 条授权）。业务连测 10 次全部 200。
+
+排查中顺带确认：`10.78.0.2:18081` 响应时间在 0.36 与 1.1–1.5 秒之间波动，根因是测试桩 `axis-sc-proof-http.py` 使用单线程 `HTTPServer` 且 `request_queue_size=5`，连接不能立即 accept 时内核重传 SYN；服务端同机自测仅 0.0006–0.037 秒，排除产品问题。
+
+另修正流程漏洞：此前解除回切定时器的命令接在 `&&` 链末尾，链路中途失败会导致定时器仍在 10 分钟后触发回滚。本次已单独停用并 disable，两端均确认无残留 timer。
