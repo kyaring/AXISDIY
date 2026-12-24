@@ -105,6 +105,25 @@ class DeviceStateTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 sc_devices.set_role(db, 'nobody', 'admin')
 
+    def test_bootstrap_administrator_is_protected_from_peers(self):
+        directory, account = store()
+        self.addCleanup(directory.cleanup)
+        account.signup('admin', 'bootstrap-password-1234', 'admin')
+        with account.transaction() as db:
+            for victim in (sc_devices.set_role, sc_devices.set_disabled, sc_devices.reset_password):
+                args = (db, 'admin', 'user') if victim is sc_devices.set_role else (db, 'admin', True)
+                if victim is sc_devices.reset_password:
+                    args = (db, 'admin', b'hash', b'salt')
+                with self.assertRaises(PermissionError):
+                    victim(*args, actor='alice')
+            # 管理员管理自己不受限制
+            sc_devices.set_role(db, 'admin', 'admin', actor='admin')
+            self.assertEqual(db.execute("SELECT role FROM sc_accounts WHERE owner='admin'").fetchone()[0], 'admin')
+            sc_devices.set_disabled(db, 'admin', False, actor='admin')
+            # 普通账户之间仍可被管理员管理
+            sc_devices.set_disabled(db, 'alice', True, actor='admin')
+            self.assertEqual(db.execute('SELECT disabled FROM sc_accounts WHERE owner=?', ('alice',)).fetchone()[0], 1)
+
     def test_capacity_cannot_drop_below_usage(self):
         directory, account = store()
         self.addCleanup(directory.cleanup)

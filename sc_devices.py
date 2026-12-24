@@ -89,18 +89,36 @@ def retire(db, device_id, owner=None):
         db.execute('UPDATE sc_policy SET desired=desired+1')
 
 
-def set_role(db, owner, role):
+# The bootstrap administrator cannot be demoted, disabled or reset by a peer
+# administrator: losing it would lock every console out of account management.
+PROTECTED = 'admin'
+
+
+def others(db, actor, target):
+    if target != actor and target == PROTECTED:
+        raise PermissionError('the bootstrap administrator is managed only by itself')
+    if not db.execute('SELECT 1 FROM sc_accounts WHERE owner=?', (target,)).fetchone():
+        raise ValueError('unknown account')
+
+
+def set_role(db, owner, role, actor=None):
     if role not in ('user', 'admin'):
         raise ValueError('invalid role')
+    if actor is not None:
+        others(db, actor, owner)
     if db.execute('UPDATE sc_accounts SET role=? WHERE owner=?', (role, owner)).rowcount != 1:
         raise ValueError('unknown account')
 
 
-def set_disabled(db, owner, disabled):
+def set_disabled(db, owner, disabled, actor=None):
+    if actor is not None:
+        others(db, actor, owner)
     db.execute('UPDATE sc_accounts SET disabled=? WHERE owner=?', (1 if disabled else 0, owner))
 
 
-def reset_password(db, owner, password_hash, salt):
+def reset_password(db, owner, password_hash, salt, actor=None):
+    if actor is not None:
+        others(db, actor, owner)
     if db.execute('UPDATE sc_accounts SET salt=?, verifier=? WHERE owner=?', (salt, password_hash, owner)).rowcount != 1:
         raise ValueError('unknown account')
 

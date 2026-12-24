@@ -476,19 +476,19 @@ class Console(Handler):
                         if not 16 <= len(new) <= 256:
                             raise ValueError
                         salt = secrets.token_bytes(16)
-                        sc_devices.reset_password(db, target, password_hash(new, salt), salt)
+                        sc_devices.reset_password(db, target, password_hash(new, salt), salt, actor=owner)
                         sc_devices.audit(db, owner, '重置密码', target)
                         revoked.append(target)
                     elif target == owner and self.path == '/admin/disable':
                         raise ValueError
                     elif self.path in ('/admin/disable', '/admin/enable'):
-                        sc_devices.set_disabled(db, target, self.path == '/admin/disable')
+                        sc_devices.set_disabled(db, target, self.path == '/admin/disable', actor=owner)
                         sc_devices.audit(db, owner, '禁用账户' if self.path == '/admin/disable' else '启用账户', target)
                         if self.path == '/admin/disable':
                             revoked.append(target)
                     else:
                         role = fields.get('role', '')
-                        sc_devices.set_role(db, target, role)
+                        sc_devices.set_role(db, target, role, actor=owner)
                         sc_devices.audit(db, owner, '设为管理员' if role == 'admin' else '降为普通用户', target)
                         revoked.append(target)
                 elif self.path in ('/device-rename', '/device-retire'):
