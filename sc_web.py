@@ -20,6 +20,7 @@ from urllib.parse import parse_qs
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from sc_identity import message
+import sc_devices
 from sc_network import schema, change
 from control import Registry
 from management import Handler, digest
@@ -83,6 +84,11 @@ class Accounts(Registry):
             db.execute("""CREATE TABLE IF NOT EXISTS sc_accounts(
                 owner TEXT PRIMARY KEY REFERENCES sc_users(id), salt BLOB NOT NULL,
                 verifier BLOB NOT NULL, role TEXT NOT NULL)""")
+            if 'disabled' not in {r[1] for r in db.execute('PRAGMA table_info(sc_accounts)')}:
+                db.execute('ALTER TABLE sc_accounts ADD COLUMN disabled INTEGER NOT NULL DEFAULT 0')
+            sc_devices.migrate(db)
+            db.execute('CREATE TABLE IF NOT EXISTS sc_audit(id INTEGER PRIMARY KEY, at INTEGER NOT NULL, '
+                       'actor TEXT NOT NULL, action TEXT NOT NULL, detail TEXT NOT NULL)')
             db.execute("""CREATE TABLE IF NOT EXISTS sc_tokens(
                 id INTEGER PRIMARY KEY, owner TEXT NOT NULL REFERENCES sc_accounts(owner),
                 hash BLOB UNIQUE NOT NULL, expires INTEGER NOT NULL, consumed INTEGER,
@@ -112,6 +118,11 @@ class Accounts(Registry):
             required.add('version')
         if operation == 'subnet':
             required.add('prefix')
+        for name in (('rx_bytes','tx_bytes') if operation == 'sync' else ()):
+            if name in fields:
+                if type(fields[name]) is not int or not 0 <= fields[name] <= 10**15:
+                    raise ValueError
+                required.add(name)
         if operation in ('sync','enroll') and 'wan_capacity' in fields:
             if type(fields['wan_capacity']) is not int or fields['wan_capacity'] not in (17,100):
                 raise ValueError
@@ -141,6 +152,7 @@ class Accounts(Registry):
                 raise PermissionError
             if operation == 'sync':
                 db.execute('INSERT OR REPLACE INTO sc_wan_clients VALUES(?,?)',(device['id'],fields.get('wan_capacity') == 100))
+                sc_devices.touch(db, device, fields.get('rx_bytes'), fields.get('tx_bytes'))
             if operation == 'tcp-observe':
                 if observed is None or device['revoked'] or db.execute('SELECT mode FROM sc_mode WHERE id=1').fetchone()[0] != 'direct' or db.execute('SELECT 1 FROM sc_retired WHERE device=?',(device['id'],)).fetchone():
                     raise PermissionError
@@ -210,7 +222,8 @@ class Accounts(Registry):
                 if row is None:
                     raise ValueError('missing signed roster')
                 extra['roster'] = row[0]
-            return dict(device=dict(device),network_protocol=2 if mode == 'direct' else 1,version=cfg[0] if cfg else 0,
+            payload = {k: device[k] for k in device.keys() if k not in ('last_seen', 'rx_bytes', 'tx_bytes')}
+            return dict(device=payload,network_protocol=2 if mode == 'direct' else 1,version=cfg[0] if cfg else 0,
                         material_card=material[0] if mode == 'direct' and material else None,
                         config=config, **extra)
 
@@ -222,7 +235,7 @@ class Accounts(Registry):
         with self.transaction() as db:
             db.execute('INSERT INTO sc_users VALUES(?)', (owner,))
             db.execute('INSERT INTO sc_networks VALUES(?,?)', (owner, '10.78.0.0/16'))
-            db.execute('INSERT INTO sc_accounts VALUES(?,?,?,?)', (owner, salt, verifier, role))
+            db.execute('INSERT INTO sc_accounts(owner,salt,verifier,role) VALUES(?,?,?,?)', (owner, salt, verifier, role))
 
     def _redeem(self, db, token, name, fingerprint, wide=False):
         now = int(time.time())
@@ -246,6 +259,22 @@ class Accounts(Registry):
         db.execute('INSERT OR REPLACE INTO sc_wan_clients VALUES(?,?)',(device['id'],wide))
         db.execute('UPDATE sc_tokens SET consumed=? WHERE id=?', (now, row['id']))
         return device
+
+
+def decorate(db, devices):
+    now = time.time()
+    retired = {r[0] for r in db.execute('SELECT device FROM sc_retired')}
+    out = []
+    for device in devices:
+        item = dict(device)
+        active = not device['revoked'] and device['id'] not in retired
+        item['state'] = ('在线' if sc_devices.online(device, now) else '离线') if active else '已移除'
+        item['last'] = sc_devices.seen(device, now) if active else '—'
+        created = device.get('created_at')
+        item['created'] = time.strftime('%Y-%m-%d %H:%M', time.localtime(created)) if created else '—'
+        item['usage'] = f"{sc_devices.usage(device.get('rx_bytes'))} 下行 / {sc_devices.usage(device.get('tx_bytes'))} 上行"
+        out.append(item)
+    return out
 
 
 class Console(Handler):
@@ -304,19 +333,23 @@ class Console(Handler):
             if self.path in ('/admin', '/api/admin/users'):
                 if db.execute('SELECT role FROM sc_accounts WHERE owner=?', (owner,)).fetchone()[0] != 'admin':
                     return self.page(403, '权限不足')
-                users = [dict(r) for r in db.execute('SELECT owner,role FROM sc_accounts')]
+                users = [dict(r) for r in db.execute('SELECT owner,role,disabled FROM sc_accounts ORDER BY owner')]
                 if self.path == '/api/admin/users':
                     return self.json_page(200, users)
                 status = [dict(r) for r in db.execute('SELECT d.id,d.owner,d.name,d.address,d.revoked,c.version AS desired,m.applied FROM sc_devices d LEFT JOIN sc_configs c ON c.device=d.id LEFT JOIN sc_material m ON m.device=d.id WHERE legacy_role IS NULL')]
-                body = view.admin(db, users, status, lambda *args: self.form(s,*args))
-                if db.execute('SELECT mode FROM sc_mode').fetchone()[0] == 'direct':
-                    body += f'<p>WAN 设备容量 {active_count(db)} / {capacity(db)}</p>'
+                live = {row['id']: row for row in decorate(db, [dict(r) for r in db.execute('SELECT * FROM sc_devices WHERE legacy_role IS NULL')])}
+                for row in status:
+                    row.update({k: live.get(row['id'], {}).get(k) for k in ('state', 'last', 'usage')})
+                body = view.admin(db, users, status, lambda *args: self.form(s,*args), active_count(db), capacity(db))
+                audit = [(time.strftime('%m-%d %H:%M', time.localtime(r[0])), escape(r[1]), escape(r[2]), escape(r[3])[:80])
+                         for r in db.execute('SELECT at,actor,action,detail FROM sc_audit ORDER BY id DESC LIMIT 50')]
+                body += view.section('操作记录', view.table(['时间','账户','动作','对象'], audit, '暂无管理员操作记录'))
                 body += view.subnets(db, owner, lambda *args: self.form(s,*args), administrator=True)
                 return self.page(200, '<output role="status">'+s.pop('feedback','')+'</output>'+body)
             if self.path == '/devices':
-                devices = self.server.store.devices(db, owner)
+                devices = decorate(db, self.server.store.devices(db, owner))
                 body = '<h1>我的设备</h1><output role="status">'+s.pop('feedback','')+'</output>'
-                body += view.section('设备列表',view.device_list(devices))
+                body += view.section('设备列表',view.device_list(devices, lambda *a: self.form(s, *a)))
                 body += view.subnets(db, owner, lambda *args: self.form(s,*args))
                 body += view.section('添加设备','<p>一次性入网 token 有效期为 5 分钟。</p>'+self.form(s, 'tokens', '', '领取入网 token'))
                 pending = []
@@ -326,7 +359,9 @@ class Console(Handler):
             match = re.fullmatch(r'/devices/([0-9]{1,18})', self.path)
             if match:
                 try:
-                    return self.page(200, view.device_detail(self.server.store.device(db, owner, int(match[1]))))
+                    detail = decorate(db, [self.server.store.device(db, owner, int(match[1]))])[0]
+                    detail['grants'] = sc_devices.grant_summary(db, {detail['id']})
+                    return self.page(200, view.device_detail(detail, lambda *a: self.form(s, *a)))
                 except PermissionError:
                     return self.page(404, '设备不存在')
             self.page(404, '页面不存在')
@@ -357,7 +392,8 @@ class Console(Handler):
                 return self.json_page(201 if operation == 'enroll' else 200, result)
             if self.headers.get_content_type() != 'application/x-www-form-urlencoded':
                 raise ValueError
-            form = parse_qs(body, strict_parsing=True, max_num_fields=6)
+            wide = self.path.startswith('/admin/') or self.path in ('/device-rename', '/device-retire')
+            form = parse_qs(body, strict_parsing=True, max_num_fields=64 if wide else 6)
             if any(len(v) != 1 for v in form.values()):
                 raise ValueError
             fields = {k:v[0] for k,v in form.items()}
@@ -371,6 +407,8 @@ class Console(Handler):
                 with store.transaction() as db:
                     account = db.execute('SELECT * FROM sc_accounts WHERE owner=?', (owner,)).fetchone()
                 if not account or not hmac.compare_digest(account['verifier'], password_hash(password, account['salt'])):
+                    raise PermissionError
+                if account['disabled']:
                     raise PermissionError
                 session, headers = self.session(owner, True)
                 session['admin'] = account['role'] == 'admin'
@@ -408,6 +446,36 @@ class Console(Handler):
                     else:
                         change(db,fields,self.path == '/admin/grant')
                     # Send the redirect after committing the requested policy.
+                elif self.path in ('/admin/disable', '/admin/enable', '/admin/role', '/admin/password', '/admin/capacity'):
+                    if db.execute('SELECT role FROM sc_accounts WHERE owner=?', (owner,)).fetchone()[0] != 'admin':
+                        raise PermissionError
+                    target = fields.get('owner', '')
+                    if self.path == '/admin/capacity':
+                        tier = int(fields.get('tier', '0'))
+                        set_capacity(db, tier)
+                        sc_devices.audit(db, owner, '设备容量', str(tier))
+                    elif self.path == '/admin/password':
+                        new = fields.get('password', '')
+                        if not 16 <= len(new) <= 256:
+                            raise ValueError
+                        salt = secrets.token_bytes(16)
+                        sc_devices.reset_password(db, target, password_hash(new, salt), salt)
+                        sc_devices.audit(db, owner, '重置密码', target)
+                    elif target == owner and self.path == '/admin/disable':
+                        raise ValueError
+                    elif self.path in ('/admin/disable', '/admin/enable'):
+                        sc_devices.set_disabled(db, target, self.path == '/admin/disable')
+                        sc_devices.audit(db, owner, '禁用账户' if self.path == '/admin/disable' else '启用账户', target)
+                    else:
+                        role = fields.get('role', '')
+                        sc_devices.set_role(db, target, role)
+                        sc_devices.audit(db, owner, '设为管理员' if role == 'admin' else '降为普通用户', target)
+                elif self.path in ('/device-rename', '/device-retire'):
+                    target = int(fields.get('id', '0'))
+                    if self.path == '/device-rename':
+                        sc_devices.rename(db, owner, target, fields.get('name'))
+                    else:
+                        sc_devices.retire(db, target, owner)
                 elif self.path == '/tokens':
                     token = secrets.token_urlsafe(32)
                     db.execute('INSERT INTO sc_tokens(owner,hash,expires) VALUES(?,?,?)',
@@ -424,7 +492,7 @@ class Console(Handler):
                     '<button data-copy="token">复制 token</button>')+view.section('连接设备',
                     f'<label>在设备上运行以下命令，然后按提示输入 token<input id="command" readonly size="72" value="{escape(self.server.join_command)}"></label>'
                     '<button data-copy="command">复制启动命令</button>')+'<output role="status"></output><a href="/devices">返回设备列表</a>')
-            s['feedback'] = {'/admin/subnet-approve':'子网已批准，等待端侧确认','/admin/subnet-revoke':'子网已撤销，等待端侧确认或租约到期','/subnet-grant':'子网授权已提交','/subnet-revoke':'子网授权已撤销','/withdraw':'token 已撤回','/admin/grant':'已提交授权','/admin/revoke':'已撤销授权','/admin/retire':'已提交设备撤销'}[self.path]
+            s['feedback'] = {'/admin/subnet-approve':'子网已批准，等待端侧确认','/admin/subnet-revoke':'子网已撤销，等待端侧确认或租约到期','/subnet-grant':'子网授权已提交','/subnet-revoke':'子网授权已撤销','/withdraw':'token 已撤回','/admin/grant':'已提交授权','/admin/revoke':'已撤销授权','/admin/retire':'已提交设备撤销','/device-rename':'设备名称已更新','/device-retire':'设备已移除，相关授权同步撤销','/admin/capacity':'档位已更新','/admin/disable':'账户已禁用','/admin/enable':'账户已启用','/admin/role':'角色已更新','/admin/password':'密码已重置'}[self.path]
             self.page(303, '', [('Location','/admin' if self.path.startswith('/admin/') else '/devices')])
         except CapacityError as error:
             self.json_page(409, {'error':str(error)})

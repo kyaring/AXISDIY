@@ -69,25 +69,62 @@ def confirmation(title, form):
     return f'<details><summary>{title}</summary>{form}</details>'
 
 
-def device_list(devices):
+def device_list(devices, form=lambda *a: ''):
     rows = [(f'<a href="/devices/{d["id"]}">{escape(d["name"])}</a>', escape(d['address']),
-             '已撤销' if d['revoked'] else '已登记') for d in devices]
-    return table(['设备名称','网络地址','登记状态'], rows, '暂无设备。领取入网 token 后，在设备上运行启动命令即可登记。')
+             escape(d.get('state') or ('已撤销' if d['revoked'] else '已登记')),
+             escape(d.get('last') or '—'), escape(d.get('usage') or '—'),
+             form('device-retire', f'<input type="hidden" name="id" value="{d["id"]}">', '移除'))
+            for d in devices]
+    return table(['设备名称','网络地址','状态','最后活跃','流量','操作'], rows,
+                 '暂无设备。领取入网 token 后，在设备上运行启动命令即可登记。')
 
 
-def device_detail(d):
+def device_detail(d, form=lambda *a: ''):
     rows = [(label, escape(str(d[key]))) for key,label in [('id','设备 ID'),('owner','所属账户'),('address','网络地址'),('fingerprint','公钥指纹')]]
     rows.append(('登记状态','已撤销' if d['revoked'] else '已登记'))
-    return '<h1>'+escape(d['name'])+'</h1>'+section('设备详情', table(['属性','值'],rows,''))
+    for key,label in (('state','当前状态'),('last','最后活跃'),('created','登记时间'),('usage','累计流量')):
+        if key in d:
+            rows.append((label, escape(str(d[key]))))
+    body = '<h1>'+escape(d['name'])+'</h1>'+section('设备详情', table(['属性','值'],rows,''))
+    body += section('重命名', form('device-rename',
+                   f'<input type="hidden" name="id" value="{d["id"]}">'
+                   '<label>设备名称<input required name="name" maxlength="64" '
+                   f'value="{escape(d["name"])}"></label>', '保存'))
+    grants = [(f'#{g[0]}', f'#{g[1]}', escape(g[2]), str(g[3])) for g in d.get('grants', [])]
+    body += section('与其他设备的端口授权', '<p>端口授权由管理员分配。这里列出与本机相关的规则。</p>' +
+                    table(['源设备','目标设备','协议','端口'], grants, '本机暂无设备间授权'))
+    if not d['revoked']:
+        body += section('移除设备', '<p>移除后本机立即失去网络访问，相关授权一并撤销。重新接入需要新的 token。</p>' +
+                        confirmation('移除该设备', form('device-retire', f'<input type="hidden" name="id" value="{d["id"]}">', '确认移除')))
+    return body
 
 
-def admin(db, users, devices, form):
+def admin(db, users, devices, form, capacity_usage=None, capacity_tier=None):
     direct = db.execute('SELECT mode FROM sc_mode WHERE id=1').fetchone()[0] == 'direct'
     body = '<h1>管理中心</h1>'
     mode = '设备直连' if direct else '服务器转发'
     explanation = '业务在获授权设备之间直接传输。' if direct else '当前业务经服务端转发；版本升级不会自动切换网络模式。'
     body += section('当前网络模式', f'<p><strong>{mode}</strong> · {explanation}</p>')
-    body += section('账户', table(['用户名','角色'],[(escape(u['owner']), '管理员' if u['role']=='admin' else '用户') for u in users],'暂无账户'))
+    accounts = []
+    for u in users:
+        hidden = f'<input type="hidden" name="owner" value="{escape(u["owner"])}">'
+        state = '已禁用' if u.get('disabled') else '正常'
+        action = form('admin/disable', hidden, '禁用') if not u.get('disabled') else form('admin/enable', hidden, '启用')
+        if u['owner'] != 'admin':
+            role = '管理员' if u['role'] == 'admin' else '用户'
+            action += form('admin/role', hidden + f'<input type="hidden" name="role" value="{"user" if u["role"]=="admin" else "admin"}">',
+                           '降为普通用户' if u['role'] == 'admin' else '设为管理员')
+        else:
+            role = '管理员'
+        action += form('admin/password', hidden + '<label>新密码<input type="password" name="password" '
+                       'minlength="16" maxlength="256" autocomplete="new-password"></label>', '重置密码')
+        accounts.append((escape(u['owner']), role, state, action))
+    body += section('账户', table(['用户名','角色','状态','操作'], accounts, '暂无账户'))
+    body += section('设备容量', f'<p>当前 {capacity_usage or 0} / 上限 {capacity_tier or "未设置"} 台 C。'
+                    '扩容到更高档位前，hub 与全部在线客户端都须已支持新版名单。</p>'
+                    + form('admin/capacity', '<label>档位<select name="tier">'
+                           + ''.join(f'<option{" selected" if t == capacity_tier else ""}>{t}</option>' for t in (20, 50, 100))
+                           + '</select></label>', '应用档位'))
     retired = {r[0] for r in db.execute('SELECT device FROM sc_retired')}
     options = []
     names = {}
@@ -98,8 +135,8 @@ def admin(db, users, devices, form):
         active = not d['revoked'] and d['id'] not in retired
         if active:
             options.append(f'<option value="{d["id"]}">{name}</option>')
-        rows.append((name,escape(d['address']), '已登记' if active else ('撤销待确认' if direct and not d['revoked'] else '已撤销'),d['desired'] or '—',d['applied'] if d['applied'] is not None else '—'))
-    body += section('设备',table(['账户 / 设备','地址','状态','目标版本','已应用'],rows,'暂无已登记设备'))
+        rows.append((name,escape(d['address']), escape(d.get('state') or ('已登记' if active else '已撤销')), escape(d.get('last') or '—'), escape(d.get('usage') or '—'), d['desired'] or '—', d['applied'] if d['applied'] is not None else '—'))
+    body += section('设备',table(['账户 / 设备','地址','状态','最后活跃','流量','目标版本','已应用'],rows,'暂无已登记设备'))
     desired, applied = db.execute('SELECT desired,applied FROM sc_policy').fetchone()
     applied = applied if applied is not None else '等待同步'
     grants = []

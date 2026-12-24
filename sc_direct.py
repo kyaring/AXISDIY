@@ -143,6 +143,14 @@ def mesh_interface(own):
     return None
 
 
+def counters(iface):
+    base = Path('/sys/class/net')/iface/'statistics'
+    try:
+        return int((base/'rx_bytes').read_text()), int((base/'tx_bytes').read_text())
+    except (OSError, ValueError):
+        return 0, 0
+
+
 def relay_policy(path, rules, deadline):
     pairs = sorted({tuple(sorted((str(ipaddress.IPv4Address(r[0])),str(ipaddress.IPv4Address(r[1]))))) for r in rules})
     write(path,(str(int(deadline*1000))+'\n'+''.join(f'{a} {b}\n' for a,b in pairs)).encode())

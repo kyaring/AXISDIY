@@ -103,6 +103,17 @@ def up(opt, command_lock):
         wide = capability.returncode == 0 and capability.stdout.strip() == b'100'
 
     next_challenge = None
+    def counters():
+        own = previous.get('device', {}).get('address')
+        if not (engine and opt.mode == 'direct' and own):
+            return {}
+        import sc_direct
+        iface = sc_direct.mesh_interface(str(own).split('/')[0])
+        if not iface:
+            return {}
+        rx, tx = sc_direct.counters(iface)
+        return {'rx_bytes': rx, 'tx_bytes': tx} if rx or tx else {}
+
     def prove(route, **fields):
         nonlocal next_challenge
         cached = next_challenge is not None
@@ -110,6 +121,8 @@ def up(opt, command_lock):
         next_challenge = None
         if int(challenge['challenge'].split('.')[0]) <= time.time()+1:
             challenge = post('challenge',{})
+        if route == 'sync':
+            fields.update(counters())
         if route in ('enroll','sync') and challenge.get('wan_capacity') == 100:
             fields['wan_capacity'] = 100 if wide else 17
             if route == 'sync' and wide and engine and engine.cached_roster:

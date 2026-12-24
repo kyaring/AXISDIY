@@ -91,6 +91,38 @@ def run(root, lifecycle=False):
             assert device['owner']=='alice'
             path = '/devices/'+str(device['id'])
             assert request(path,cookie=a)[0]==200 and request(path,cookie=b)[0]==404
+            listed = request('/devices',cookie=a)[1]
+            for column in ('状态','最后活跃','流量'):
+                assert column in listed, column
+            detail = request(path,cookie=a)[1]
+            for action in ('device-rename','device-retire','重命名'):
+                assert action in detail, action
+            did = device['id']
+            assert request('/device-rename',dict(id=did,name='hijack',csrf=cb),b)[0]==403
+            assert request('/device-rename',dict(id=did,name='书房',csrf=ca),a)[0]==303
+            assert '书房' in request('/devices',cookie=a)[1]
+            beat = proof('sync',device=did,rx_bytes=4096,tx_bytes=2048)
+            assert request('/api/sync',beat,api=True)[0]==200
+            online = request(path,cookie=a)[1]
+            assert '在线' in online.split('当前状态')[1][:60], 'state'
+            assert '4.0 KB' in online, 'usage'
+            assert '在线' in request('/devices',cookie=a)[1], 'list-state'
+            page = request('/admin',cookie=admin)[1]
+            for control in ('admin/capacity','admin/disable','admin/password','设备容量','操作记录'):
+                assert control in page, control
+            with store.transaction() as db:
+                db.execute('UPDATE sc_capacity SET tier=17')
+            assert request('/admin/capacity',dict(tier='50',csrf=csrf(admin)),admin)[0]==303
+            with store.transaction() as db:
+                assert db.execute('SELECT tier FROM sc_capacity').fetchone()[0]==50
+                assert db.execute('SELECT COUNT(*) FROM sc_audit').fetchone()[0]>=1
+            assert request('/admin/disable',dict(owner='bob',csrf=csrf(admin)),admin)[0]==303
+            assert request('/login',dict(user='bob',password=password))[0]==403
+            assert request('/admin/enable',dict(owner='bob',csrf=csrf(admin)),admin)[0]==303
+            assert request('/login',dict(user='bob',password=password))[0]==303
+            assert request('/device-retire',dict(id=did,csrf=ca),a)[0]==303
+            with store.transaction() as db:
+                assert db.execute('SELECT COUNT(*) FROM sc_retired WHERE device=?',(did,)).fetchone()[0]==1
             assert 'alice-only' not in request('/devices',cookie=b)[1]
             old = issue()
             with store.transaction() as db:

@@ -1,0 +1,105 @@
+"""Device state columns, console actions and their shared queries."""
+import sqlite3
+import time
+
+ONLINE = 45  # seconds since the last authenticated sync
+
+
+def migrate(db):
+    known = {r[1] for r in db.execute('PRAGMA table_info(sc_devices)')}
+    for name, kind in (('created_at', 'INTEGER'), ('last_seen', 'INTEGER'),
+                       ('rx_bytes', 'INTEGER'), ('tx_bytes', 'INTEGER')):
+        if name not in known:
+            db.execute(f'ALTER TABLE sc_devices ADD COLUMN {name} {kind}')
+    db.execute('UPDATE sc_devices SET created_at=? WHERE created_at IS NULL', (int(time.time()),))
+
+
+def online(device, now=None):
+    return bool(device.get('last_seen')) and (now or time.time()) - device['last_seen'] <= ONLINE
+
+
+def seen(device, now=None):
+    value = device.get('last_seen')
+    if not value:
+        return '从未连接'
+    seconds = max(0, int((now or time.time()) - value))
+    if seconds <= ONLINE:
+        return '在线'
+    if seconds < 3600:
+        return f'{seconds // 60} 分钟前'
+    if seconds < 86400:
+        return f'{seconds // 3600} 小时前'
+    return f'{seconds // 86400} 天前'
+
+
+def usage(value):
+    value = value or 0
+    for unit in ('B', 'KB', 'MB', 'GB'):
+        if value < 1024:
+            return f'{value:.0f} {unit}' if unit == 'B' else f'{value:.1f} {unit}'
+        value /= 1024
+    return f'{value:.1f} TB'
+
+
+def touch(db, device, rx=0, tx=0):
+    """Every authenticated sync proves the device is alive.
+
+    Counters arrive as cumulative totals, so keep the latest value: a replay
+    of the same total must not inflate usage.
+    """
+    db.execute('UPDATE sc_devices SET last_seen=?, '
+               'rx_bytes=MAX(COALESCE(rx_bytes,0),?), tx_bytes=MAX(COALESCE(tx_bytes,0),?) WHERE id=?',
+               (int(time.time()), max(0, int(rx or 0)), max(0, int(tx or 0)), device['id']))
+
+
+def grant_summary(db, ids):
+    return [(src, dst, proto, port)
+            for src, dst, proto, port in db.execute('SELECT src,dst,proto,port FROM sc_grants ORDER BY src,dst,proto,port')
+            if src in ids or dst in ids]
+
+
+def _last_seen(db, device_id):
+    row = db.execute('SELECT last_seen FROM sc_devices WHERE id=?', (device_id,)).fetchone()
+    return row[0] if row else None
+
+
+def rename(db, owner, device_id, name):
+    name = (name or '').strip()
+    if not 1 <= len(name) <= 64 or any(ord(c) < 32 for c in name):
+        raise ValueError('invalid device name')
+    if db.execute('UPDATE sc_devices SET name=? WHERE id=? AND owner=?', (name, device_id, owner)).rowcount != 1:
+        raise PermissionError
+    db.execute('UPDATE sc_policy SET desired=desired+1')
+
+
+def retire(db, device_id, owner=None):
+    where = 'id=?' if owner is None else 'id=? AND owner=?'
+    args = (device_id,) if owner is None else (device_id, owner)
+    if db.execute('SELECT 1 FROM sc_devices WHERE ' + where, args).fetchone() is None:
+        raise PermissionError
+    if db.execute('INSERT OR IGNORE INTO sc_retired VALUES(?)', (device_id,)).rowcount:
+        db.execute('DELETE FROM sc_grants WHERE src=? OR dst=?', (device_id, device_id))
+        db.execute('UPDATE sc_policy SET desired=desired+1')
+
+
+def set_role(db, owner, role):
+    if role not in ('user', 'admin'):
+        raise ValueError('invalid role')
+    if db.execute('UPDATE sc_accounts SET role=? WHERE owner=?', (role, owner)).rowcount != 1:
+        raise ValueError('unknown account')
+
+
+def set_disabled(db, owner, disabled):
+    db.execute('UPDATE sc_accounts SET disabled=? WHERE owner=?', (1 if disabled else 0, owner))
+
+
+def reset_password(db, owner, password_hash, salt):
+    if db.execute('UPDATE sc_accounts SET salt=?, verifier=? WHERE owner=?', (salt, password_hash, owner)).rowcount != 1:
+        raise ValueError('unknown account')
+
+
+def audit(db, actor, action, detail):
+    db.execute('CREATE TABLE IF NOT EXISTS sc_audit(id INTEGER PRIMARY KEY, at INTEGER NOT NULL, '
+               'actor TEXT NOT NULL, action TEXT NOT NULL, detail TEXT NOT NULL)')
+    db.execute('INSERT INTO sc_audit(at,actor,action,detail) VALUES(?,?,?,?)',
+               (int(time.time()), actor, action, detail))
