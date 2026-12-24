@@ -59,3 +59,11 @@
 ## 线上升级至 6fb1413
 
 WJY C 与 OCI Web、S agent、测试 C 已分段重启。两台设备均报告新版容量能力，验收时配置版本与已应用版本相等。旧部署沿用 17 台兼容额度，中继关闭。通过 10.78.0.2 的 SSH 可登录，18081 回包源为 10.78.0.1，WJY 记录 IPv4 direct。公网登录页 HTTP 200，TLS 校验通过。两端回切定时器已停止，旧程序保存在各机 /opt/axis-release-6fb1413。运行引擎 SHA256 为 a2f7d9458cd0d554ace64907a66f325a49f9fe658188a79ea9a33fcf93032ea6。
+
+## 线上升级至 b0b6f77（Web 控制台基础功能）
+
+WJY C 与 OCI Web、S agent、测试 C 已分段重启至 b0b6f77。旧库就地迁移后新旧服务端均可回读：2 台设备、50 档、设备表 11 列。运行引擎 SHA256 为 `fbc4c5953bc9643563459d9b83754cb782662e5e903efe9e49b7a020a23de4eb`，zipapp 为 `24cd014ddf4c204bda6886e7655dfdad54d518a71b7c7da6855bfe09a6923fd6`（客户端）与 `a2ec398b1714a2c4c2c535546f0a2f5669ff9ef75c1c5e25aa727f0d32c2c829`（服务端）。
+
+验收：两台设备心跳分别在 3 秒和 1 秒内，rx/tx 计数已在真实链路上增长；10.78.0.2 的 SSH 与 18081 回包正常（源 10.78.0.1）；公网登录页 HTTP 200 且 TLS 校验通过。回切定时器已解除，旧程序保存在 `/opt/axis-release-b0b6f77`。
+
+已知问题：OCI 未安装任何 NTP 客户端（无 systemd-timesyncd、chrony、ntpd），`System clock synchronized: no`，与 WJY 相差约 35 秒。WJY 的 timesyncd 已启用。修复需在 OCI 安装 chrony，涉及新增软件包，未执行。

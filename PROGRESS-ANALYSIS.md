@@ -13,6 +13,7 @@
 | 自动 TCP（实验性，默认关闭） | 已验收（隔离环境） | [TCP-REPAIR.md](TCP-REPAIR.md) |
 | 显式 TCP / UDP / 子网 | 已验收（隔离环境） | [JOINT-VALIDATION.md](JOINT-VALIDATION.md) |
 | hub 中继兜底 | 默认关闭；隔离双 NAT 兜底、撤权和切回直连通过 | [中继验收记录](RELAY-FEASIBILITY.md) |
+| Web 控制台设备状态与自助操作 | 已上线（b0b6f77） | [DIRECT-REDEPLOY.md](DIRECT-REDEPLOY.md) |
 | 性能基线 | 单次样本，未做重复统计 | [bench/README.md](bench/README.md) |
 | 冷启动测量工具 | 已重写，新口径尚无生产实测 | [COLDSTART.md](COLDSTART.md) |
 
