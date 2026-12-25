@@ -398,6 +398,37 @@ class Console(Handler):
                 audit = [(time.strftime('%m-%d %H:%M', time.localtime(r[0])), escape(r[1]), escape(r[2]), escape(r[3])[:80])
                          for r in db.execute('SELECT at,actor,action,detail FROM sc_audit ORDER BY id DESC LIMIT 50')]
                 body += view.section('操作记录', view.table(['时间','账户','动作','对象'], audit, '暂无管理员操作记录'))
+                tokens = db.execute('SELECT id,name,scopes,created,expires,revoked,last_used '
+                                    'FROM sc_api_tokens WHERE owner=? ORDER BY id', (owner,))
+                rows = [(str(r['id']), escape(r['name']), escape(r['scopes']),
+                         time.strftime('%Y-%m-%d', time.localtime(r['expires'])),
+                         '已吊销' if r['revoked'] else '有效',
+                         view.confirmation('吊销令牌', self.form(s,'api-token-revoke',
+                             f'<input type="hidden" name="id" value="{r["id"]}">', '确认吊销')))
+                        for r in tokens]
+                scope_boxes = ''.join(f'<label><input type="checkbox" name="scope" value="{name}"> {name}</label>'
+                                      for name in self.server.scopes)
+                body += view.section('API 令牌',
+                    '<p>令牌只在创建时显示一次。作用域决定它能做什么，<code>admin</code> 含全部权限。</p>'
+                    + self.form(s, 'api-token',
+                        '<label>名称<input required name="name" maxlength="64"></label>'
+                        + scope_boxes + '<label>有效天数<input name="days" type="number" min="1" max="365" value="90"></label>',
+                        '创建令牌')
+                    + view.table(['ID','名称','作用域','到期','状态','操作'], rows, '暂无 API 令牌'))
+                hooks = db.execute('SELECT id,url,events,active FROM sc_webhooks WHERE owner=? ORDER BY id', (owner,))
+                hook_rows = [(str(r['id']), escape(r['url']), escape(r['events']),
+                              '启用' if r['active'] else '停用',
+                              view.confirmation('删除', self.form(s,'webhook-delete',
+                                  f'<input type="hidden" name="id" value="{r["id"]}">', '确认删除')))
+                             for r in hooks]
+                body += view.section('Webhook',
+                    '<p>事件按 HMAC 签名投递，请求头 <code>X-Axis-Signature</code>，格式为 <code>sha256=...</code>。仅接受 https 地址。</p>'
+                    + self.form(s, 'webhook',
+                        '<label>地址<input required name="url" maxlength="2048" placeholder="https://"></label>'
+                        + ''.join(f'<label><input type="checkbox" name="event" value="{e}"> {e}</label>'
+                                  for e in self.server.events),
+                        '添加 Webhook')
+                    + view.table(['ID','地址','事件','状态','操作'], hook_rows, '暂无 Webhook'))
                 body += view.subnets(db, owner, lambda *args: self.form(s,*args), administrator=True)
                 return self.page(200, '<output role="status">'+s.pop('feedback','')+'</output>'+body)
             if self.path == '/devices':
@@ -549,6 +580,31 @@ class Console(Handler):
                         sc_devices.retire(db, target, None if administrator and holder[0] != owner else owner)
                         if holder[0] != owner:
                             sc_devices.audit(db, owner, '移除设备', f'{holder[0]}/{target}')
+                elif self.path in ('/api-token', '/api-token-revoke', '/webhook', '/webhook-delete'):
+                    import sc_api
+                    admin = db.execute('SELECT role FROM sc_accounts WHERE owner=?', (owner,)).fetchone()[0] == 'admin'
+                    if not admin:
+                        raise PermissionError
+                    if self.path == '/api-token':
+                        scopes = fields.get('scope') or ['devices:read']
+                        scopes = scopes if isinstance(scopes, list) else [scopes]
+                        created = sc_api.issue(db, owner, fields.get('name'), scopes, int(fields.get('days', 90)))
+                        self.server.new_token = created
+                        sc_devices.audit(db, owner, '创建 API 令牌', fields.get('name', ''))
+                    elif self.path == '/api-token-revoke':
+                        sc_api.revoke(db, owner, int(fields['id']))
+                        sc_devices.audit(db, owner, '吊销 API 令牌', fields['id'])
+                    elif self.path == '/webhook':
+                        events = fields.get('event') or list(sc_api.EVENTS)
+                        events = events if isinstance(events, list) else [events]
+                        secret = sc_api.add_hook(db, owner, fields.get('url'), events)
+                        self.server.new_hook_secret = secret
+                        sc_devices.audit(db, owner, '添加 Webhook', fields.get('url', ''))
+                    else:
+                        if db.execute('DELETE FROM sc_webhooks WHERE id=? AND owner=?',
+                                      (int(fields['id']), owner)).rowcount != 1:
+                            raise ValueError('unknown webhook')
+                        sc_devices.audit(db, owner, '删除 Webhook', fields['id'])
                 elif self.path == '/tokens':
                     token = secrets.token_urlsafe(32)
                     db.execute('INSERT INTO sc_tokens(owner,hash,expires) VALUES(?,?,?)',
@@ -567,7 +623,7 @@ class Console(Handler):
                     '<button data-copy="command">复制启动命令</button>')+'<output role="status"></output><a href="/devices">返回设备列表</a>')
             for name in revoked:
                 self.server.drop_sessions(name)
-            s['feedback'] = {'/admin/subnet-approve':'子网已批准，等待端侧确认','/admin/subnet-revoke':'子网已撤销，等待端侧确认或租约到期','/subnet-grant':'子网授权已提交','/subnet-revoke':'子网授权已撤销','/withdraw':'token 已撤回','/admin/grant':'已提交授权','/admin/revoke':'已撤销授权','/admin/retire':'已提交设备撤销','/device-rename':'设备名称已更新','/device-retire':'设备已移除，相关授权同步撤销','/admin/capacity':'档位已更新','/admin/disable':'账户已禁用','/admin/enable':'账户已启用','/admin/role':'角色已更新','/admin/password':'密码已重置'}[self.path]
+            s['feedback'] = {'/admin/subnet-approve':'子网已批准，等待端侧确认','/admin/subnet-revoke':'子网已撤销，等待端侧确认或租约到期','/subnet-grant':'子网授权已提交','/subnet-revoke':'子网授权已撤销','/withdraw':'token 已撤回','/admin/grant':'已提交授权','/admin/revoke':'已撤销授权','/admin/retire':'已提交设备撤销','/device-rename':'设备名称已更新','/device-retire':'设备已移除，相关授权同步撤销','/admin/capacity':'档位已更新','/admin/disable':'账户已禁用','/admin/enable':'账户已启用','/admin/role':'角色已更新','/admin/password':'密码已重置','/api-token':'API 令牌已创建','/api-token-revoke':'API 令牌已吊销','/webhook':'Webhook 已添加','/webhook-delete':'Webhook 已删除'}[self.path]
             self.page(303, '', [('Location','/admin' if self.path.startswith('/admin/') else '/devices')])
         except CapacityError as error:
             self.json_page(409, {'error':str(error)})
@@ -640,5 +696,7 @@ def serve(args):
         import sc_api
         with store.transaction() as db:
             sc_api.schema(db)
+        server.scopes = sc_api.SCOPES
+        server.events = sc_api.EVENTS
         sc_api.Delivery(store).start()
         server.serve_forever()

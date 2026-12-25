@@ -125,6 +125,21 @@ def run(root, lifecycle=False):
             # 禁用必须立刻踢掉已登录会话，而不是等会话自然过期
             assert request('/admin/enable',dict(owner='bob',csrf=csrf(admin)),admin)[0]==303
             assert request('/login',dict(user='bob',password=password))[0]==303
+            # 管理页创建并吊销 API 令牌
+            admin_page = request('/admin',cookie=admin)[1]
+            for marker in ('API 令牌','Webhook','api-token','webhook'):
+                assert marker in admin_page, marker
+            ac = csrf(admin)
+            assert request('/api-token',dict(name='ci',scope='devices:read',days='30',csrf=ac),admin)[0]==303
+            admin_page = request('/admin',cookie=admin)[1]
+            assert 'ci' in admin_page
+            with store.transaction() as db:
+                token_id = db.execute("SELECT id FROM sc_api_tokens WHERE name='ci'").fetchone()[0]
+            assert request('/api-token-revoke',dict(id=token_id,csrf=ac),admin)[0]==303
+            with store.transaction() as db:
+                assert db.execute('SELECT revoked FROM sc_api_tokens WHERE id=?',(token_id,)).fetchone()[0]==1
+            assert request('/webhook',dict(url='https://example.com/h',event='device.retired',csrf=ac),admin)[0]==303
+            assert request('/webhook',dict(url='http://plain.example.com/h',event='device.retired',csrf=ac),admin)[0]==400
             assert request('/device-retire',dict(id=did,csrf=ca),a)[0]==303
             with store.transaction() as db:
                 assert db.execute('SELECT COUNT(*) FROM sc_retired WHERE device=?',(did,)).fetchone()[0]==1
