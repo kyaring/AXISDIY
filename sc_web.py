@@ -316,7 +316,8 @@ class Console(Handler):
         except CookieError:
             return
         key = cookie.get('__Host-axis')
-        session = self.server.sessions.get(key.value) if key else None
+        with self.server.session_lock:
+            session = self.server.sessions.get(key.value) if key else None
         if not session or session['expires'] <= time.monotonic():
             return
         return session
@@ -328,14 +329,14 @@ class Console(Handler):
             return None, None
         row = db.execute('SELECT role,disabled FROM sc_accounts WHERE owner=?', (session['user'],)).fetchone()
         if not row or row['disabled']:
-            self.server.sessions.pop(next((k for k, v in self.server.sessions.items() if v is session), ''), None)
+            with self.server.session_lock:
+                self.server.sessions.pop(next((k for k, v in self.server.sessions.items() if v is session), ''), None)
             return None, None
         session['admin'] = row['role'] == 'admin'
         return session, row
 
     def do_GET(self):
-        with self.server.web_lock:
-            self._get()
+        self._get()
 
     def _get(self):
         if self.path in ('/', '/login', '/signup', '/admin/login'):
@@ -382,10 +383,7 @@ class Console(Handler):
             self.page(404, '页面不存在')
 
     def do_POST(self):
-        if self.path.startswith('/api/'):
-            return self._post()
-        with self.server.web_lock:
-            return self._post()
+        return self._post()
 
     def _post(self):
         try:
@@ -537,15 +535,16 @@ class Console(Handler):
 
 class ConsoleServer(ThreadingMixIn, HTTPServer):
     def drop_sessions(self, user):
-        for key, session in list(self.sessions.items()):
-            if session['user'] == user:
-                self.sessions.pop(key, None)
+        with self.session_lock:
+            for key, session in list(self.sessions.items()):
+                if session['user'] == user:
+                    self.sessions.pop(key, None)
 
     request_queue_size = 128
 
     def __init__(self, *args):
-        self.slots = threading.BoundedSemaphore(12)
-        self.web_lock = threading.Lock()
+        self.slots = threading.BoundedSemaphore(32)
+        self.session_lock = threading.Lock()
         super().__init__(*args)
 
     def process_request(self, request, address):
@@ -589,6 +588,7 @@ def serve(args):
         with store.transaction() as db:
             db.executemany('INSERT OR IGNORE INTO sc_subnet_protected VALUES(?)',[(n,) for n in store.protected_subnets])
         server.sessions = {}
+        server.session_lock = threading.Lock()
         server.store = store
         server.context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         server.context.minimum_version = ssl.TLSVersion.TLSv1_2

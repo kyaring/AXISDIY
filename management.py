@@ -66,19 +66,23 @@ class Handler(BaseHTTPRequestHandler):
         item = cookies.get('__Host-axis')
         sessions = self.server.sessions
         now = time.monotonic()
-        for key in list(sessions):
-            if sessions[key]['expires'] <= now:
-                del sessions[key]
+        with self.server.session_lock:
+            for key in list(sessions):
+                if sessions[key]['expires'] <= now:
+                    del sessions[key]
         key = item.value if item else ''
-        if key in sessions and sessions[key]['user'] == user:
-            return sessions[key], []
+        item = sessions.get(key) if key else None
+        if item and item['user'] == user:
+            return item, []
         if not create:
             return None, []
-        if len(sessions) >= 1024:
-            del sessions[next(iter(sessions))]
         key = secrets.token_urlsafe(32)
-        sessions[key] = dict(user=user, expires=now+1800, csrf=secrets.token_urlsafe(32))
-        return sessions[key], [('Set-Cookie', f'__Host-axis={key}; Path=/; Max-Age=1800; Secure; HttpOnly; SameSite=Strict')]
+        with self.server.session_lock:
+            if len(sessions) >= 1024:
+                del sessions[next(iter(sessions))]
+            sessions[key] = dict(user=user, expires=now+1800, csrf=secrets.token_urlsafe(32))
+            session = sessions[key]
+        return session, [('Set-Cookie', f'__Host-axis={key}; Path=/; Max-Age=1800; Secure; HttpOnly; SameSite=Strict')]
 
     def form(self, session, action, fields, label):
         return (f'<form method="post" action="/{action}"><input type="hidden" name="csrf" '
@@ -225,6 +229,7 @@ def main():
         server.accounts = dict(zip(('admin', 'reader'), map(digest, passwords)))
         passwords.clear()
         server.sessions = {}
+        server.session_lock = threading.Lock()
         server.control = Control(args.root)
         server.context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         server.context.minimum_version = ssl.TLSVersion.TLSv1_2
