@@ -113,6 +113,22 @@ class ConsumerRoutingTests(Harness):
             sc_exit.install([dict(entry[0], interface='axis0')], '10.78.0.2', 'axis0')
 
 
+class CleanupTests(unittest.TestCase):
+    def test_sysctls_restored_on_nft_failure(self):
+        from unittest.mock import patch
+        from sc_direct import Client
+        client = object.__new__(Client)
+        client.host_network = False
+        client.subnet_sysctls = {'net.ipv4.ip_forward': '0', 'net.ipv4.conf.all.rp_filter': '1'}
+        with (patch('sc_subnet_runtime.cleanup'), patch('sc_exit.cleanup'),
+              patch('sc_exit.teardown_rules', side_effect=OSError('nft failed')),
+              patch('sc_direct.sp.run') as run):
+            with self.assertRaisesRegex(OSError, 'nft failed'):
+                client.clear_routes()
+            run.assert_called_once_with(['sysctl', '-qw', 'net.ipv4.ip_forward=0', 'net.ipv4.conf.all.rp_filter=1'],
+                                        check=True, timeout=5)
+
+
 class FirewallTests(unittest.TestCase):
     def setUp(self):
         self._orig = (sc_exit._underlay_device,)

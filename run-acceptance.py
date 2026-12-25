@@ -54,6 +54,8 @@ lab=root/'lab'
 if lab.is_dir():
     evidence=root/'evidence'; evidence.mkdir(mode=0o700)
     names=('acceptance.json','tcp-lifecycle.json','recovery-times.json','peer-payload.txt','tcp-observations.json','nat1-rules.txt','nat2-rules.txt','revoke-confirmations.json','home-expired-set.json','mobile-expired-set.json','home-tcp-states.jsonl','mobile-tcp-states.jsonl','https-evidence.jsonl')
+    if a.kind == 'exit':
+        names += ('home-exit.txt', 'mobile-exit.txt', 'nat1-exit.txt')
     retained=[]
     for name in names:
         item=lab/name
@@ -61,9 +63,12 @@ if lab.is_dir():
             data=item.read_bytes(); target=evidence/name; target.write_bytes(data); target.chmod(0o600)
             retained.append(dict(path=name,sha256=hashlib.sha256(data).hexdigest()))
     for node in ('home','mobile','web','hub'):
-        for item in (lab/node/'network/mesh.log',lab/node/'mesh.log'):
+        logs = [lab/node/'network/mesh.log', lab/node/'mesh.log']
+        if a.kind == 'exit':
+            logs.append(lab/node/'network/subnet.log')
+        for item in logs:
             if item.is_file():
-                name=node+'-'+item.parent.name+'-mesh.log'; data=item.read_bytes()
+                name=node+'-'+item.parent.name+'-'+item.name; data=item.read_bytes()
                 target=evidence/name;target.write_bytes(data);target.chmod(0o600)
                 retained.append(dict(path=name,sha256=hashlib.sha256(data).hexdigest()))
     (evidence/'manifest.json').write_text(json.dumps(retained,indent=2))

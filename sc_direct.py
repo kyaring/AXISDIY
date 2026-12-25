@@ -1,6 +1,7 @@
 """Experimental direct-only Mesh adapter; S coordinates, C enforces timed ACL."""
 import base64
 import ctypes
+from contextlib import ExitStack
 import hashlib
 import ipaddress
 import json
@@ -359,11 +360,13 @@ class Client(Mesh):
             return
         from sc_subnet_runtime import cleanup
         import sc_exit
-        cleanup()
-        sc_exit.cleanup()
-        sc_exit.teardown_rules()
-        for key, value in self.subnet_sysctls.items():
-            sp.run(['sysctl', '-qw', f'{key}={value}'], check=True, timeout=5)
+        # Restore forwarding even if removing an interface, rule or nft table fails.
+        settings = [f'{key}={self.subnet_sysctls[key]}' for key in ('net.ipv4.ip_forward', 'net.ipv4.conf.all.rp_filter')]
+        with ExitStack() as restore:
+            restore.callback(sp.run, ['sysctl', '-qw', *settings], check=True, timeout=5)
+            restore.callback(sc_exit.teardown_rules)
+            restore.callback(sc_exit.cleanup)
+            cleanup()
 
     def stop(self):
         try:
