@@ -87,6 +87,10 @@ def run(root):
 
             print('== 鉴权')
             assert call('GET','/api/v1/me')[0] == 401
+            # 未认证时不得泄露端点是否存在：真实端点与虚构端点都必须 401
+            for path in ('/api/v1/me', '/api/v1/nope', '/api/v1/devices/1'):
+                assert call('GET', path)[0] == 401, path
+            print('未认证时全部 401，不泄露路由')
             assert call('GET','/api/v1/me', token='axis_bogus')[0] == 401
             status, body, _ = call('GET','/api/v1/me', token=read_token)
             assert status == 200 and body['account'] == 'alice', body

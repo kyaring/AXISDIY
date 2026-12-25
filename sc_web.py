@@ -354,16 +354,18 @@ class Console(Handler):
             data = json.loads(raw) if raw.strip() else {}
             if not isinstance(data, dict):
                 raise sc_api_routes.ApiError(400, 'body must be a JSON object')
-            matched = sc_api_routes.match(method, self.path)
-            if matched is None:
-                raise sc_api_routes.ApiError(404, 'unknown endpoint')
-            name, scope, params = matched
+            # Authenticate before routing: an unauthenticated caller must not be
+            # able to tell a real endpoint from an invented one.
             with self.server.store.transaction() as db:
                 sc_api.schema(db)
                 auth = sc_api.verify(db, sc_api_routes.bearer(self))
                 if auth is None:
                     raise sc_api_routes.ApiError(401, 'invalid or missing token')
                 owner, scopes = auth
+                matched = sc_api_routes.match(method, self.path)
+                if matched is None:
+                    raise sc_api_routes.ApiError(404, 'unknown endpoint')
+                name, scope, params = matched
                 if scope and not sc_api.allows(scopes, scope):
                     raise sc_api_routes.ApiError(403, 'scope %s required' % scope)
                 result = getattr(sc_api_routes.Api(self, self.server.store, db, owner, scopes),
