@@ -306,6 +306,7 @@ class Console(Handler):
         self.send_header('Content-Length', str(len(data)))
         self.end_headers()
         self.wfile.write(data)
+        return True
 
     def current(self):
         """Validate the session cookie without opening a nested transaction."""
@@ -336,7 +337,44 @@ class Console(Handler):
         return session, row
 
     def do_GET(self):
+        if self.dispatch_api('GET'):
+            return
         self._get()
+
+    def dispatch_api(self, method):
+        """Serve /api/v1/* with bearer tokens; legacy /api/* stays the device protocol."""
+        if not self.path.startswith('/api/v1/'):
+            return False
+        import sc_api, sc_api_routes
+        try:
+            size = int(self.headers.get('Content-Length', '0') or 0)
+            if size < 0 or size > 65536:
+                raise sc_api_routes.ApiError(413, 'payload too large')
+            raw = self.rfile.read(size).decode() if size else ''
+            data = json.loads(raw) if raw.strip() else {}
+            if not isinstance(data, dict):
+                raise sc_api_routes.ApiError(400, 'body must be a JSON object')
+            matched = sc_api_routes.match(method, self.path)
+            if matched is None:
+                raise sc_api_routes.ApiError(404, 'unknown endpoint')
+            name, scope, params = matched
+            with self.server.store.transaction() as db:
+                sc_api.schema(db)
+                auth = sc_api.verify(db, sc_api_routes.bearer(self))
+                if auth is None:
+                    raise sc_api_routes.ApiError(401, 'invalid or missing token')
+                owner, scopes = auth
+                if scope and not sc_api.allows(scopes, scope):
+                    raise sc_api_routes.ApiError(403, 'scope %s required' % scope)
+                result = getattr(sc_api_routes.Api(self, self.server.store, db, owner, scopes),
+                                 name)(params, data)
+            return self.json_page(200, result)
+        except sc_api_routes.ApiError as error:
+            return self.json_page(error.status, {'error': error.message})
+        except PermissionError:
+            return self.json_page(403, {'error': 'forbidden'})
+        except (ValueError, TypeError, KeyError, sqlite3.IntegrityError) as error:
+            return self.json_page(400, {'error': type(error).__name__})
 
     def _get(self):
         if self.path in ('/', '/login', '/signup', '/admin/login'):
@@ -383,7 +421,13 @@ class Console(Handler):
             self.page(404, '页面不存在')
 
     def do_POST(self):
+        if self.dispatch_api('POST'):
+            return
         return self._post()
+
+    def do_DELETE(self):
+        if not self.dispatch_api('DELETE'):
+            self.page(404, '页面不存在')
 
     def _post(self):
         try:
@@ -593,4 +637,8 @@ def serve(args):
         server.context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         server.context.minimum_version = ssl.TLSVersion.TLSv1_2
         server.context.load_cert_chain(args.cert,args.key)
+        import sc_api
+        with store.transaction() as db:
+            sc_api.schema(db)
+        sc_api.Delivery(store).start()
         server.serve_forever()

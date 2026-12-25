@@ -182,6 +182,8 @@ class ReleaseBundleTests(unittest.TestCase):
             for role in ('server','client'):
                 names = zipfile.ZipFile(Path(out)/('axis-'+role)).namelist()
                 self.assertIn('sc_devices.py', names, role)
+                self.assertIn('sc_api.py', names, role)
+                self.assertIn('sc_api_routes.py', names, role)
                 self.assertIn('sc_identity.py', names, role)
 
 
