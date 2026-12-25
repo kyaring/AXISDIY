@@ -55,11 +55,15 @@ class WireTests(unittest.TestCase):
     def test_unknown_name_is_not_answered_locally(self):
         self.assertIsNone(sc_dns.answer(sc_dns.build_query('example.com'), {'a.axis': '10.78.0.1'}))
 
-    def test_non_a_query_is_not_answered(self):
+    def test_aaaa_for_a_mesh_name_gets_an_empty_answer(self):
+        # 必须是 NOERROR 空应答：返回 NXDOMAIN 会让 getaddrinfo 放弃后续的 A 查询
         query = sc_dns.build_query('laptop.axis')
-        # 把 qtype 改成 AAAA
         patched = query[:-4] + struct.pack('!HH', 28, 1)
-        self.assertIsNone(sc_dns.answer(patched, {'laptop.axis': '10.78.0.1'}))
+        reply = sc_dns.answer(patched, {'laptop.axis': '10.78.0.1'})
+        self.assertIsNotNone(reply, '已知 mesh 名的 AAAA 必须由本地应答')
+        rcode = struct.unpack('!H', reply[2:4])[0] & 0x000f
+        self.assertEqual(rcode, 0, '必须是 NOERROR 而不是 NXDOMAIN')
+        self.assertEqual(struct.unpack('!H', reply[6:8])[0], 0, '不应带任何记录')
 
     def test_malformed_packets_do_not_raise(self):
         for packet in (b'', b'\x00', b'\x12\x34' + b'\x00' * 10, b'\xff' * 40):
@@ -140,10 +144,15 @@ class BindTests(unittest.TestCase):
         self.assertIn(str(taken), str(caught.exception))
 
     def test_explicit_port_is_honoured(self):
-        resolver = sc_dns.Resolver({'a.axis': '10.78.0.1'}, port=0)
+        # 用明确空闲的高位端口，避免受机器上其他 DNS 客户端干扰
+        probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        probe.bind(('127.0.0.53', 0))
+        free = probe.getsockname()[1]
+        probe.close()
+        resolver = sc_dns.Resolver({'a.axis': '10.78.0.1'}, port=free)
         sock = resolver.bind()
         self.addCleanup(resolver.stop)
-        self.assertEqual(resolver.address[0], '127.0.0.53')
+        self.assertEqual(resolver.address, ('127.0.0.53', free))
 
 
 class LiveResolverTests(unittest.TestCase):

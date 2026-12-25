@@ -96,6 +96,19 @@ def parse_question(packet):
     return qid, '.'.join(labels), qtype, packet[12:offset + 4]
 
 
+def empty_answer(packet):
+    """NOERROR with no records: the name exists here but has nothing of this type.
+
+    Returning NXDOMAIN instead would tell glibc the name does not exist at all,
+    so `getaddrinfo(name)` stops after the AAAA query and never asks for A.
+    """
+    parsed = parse_question(packet)
+    if parsed is None:
+        return None
+    qid, _name, _qtype, question = parsed
+    return struct.pack('!HHHHHH', qid, 0x8180, 1, 0, 0, 0) + question
+
+
 def answer(packet, table, ttl=30):
     """Answer an A query for a mesh name; return None to let the caller forward."""
     parsed = parse_question(packet)
@@ -103,8 +116,11 @@ def answer(packet, table, ttl=30):
         return None
     qid, name, qtype, question = parsed
     address = table.get(name)
-    if address is None or qtype != TYPE_A:
+    if address is None:
         return None
+    if qtype != TYPE_A:
+        # 名字在 mesh 内存在，但本类型没有记录：空应答，绝不能让上游判成不存在
+        return empty_answer(packet)
     rdata = ipaddress.IPv4Address(address).packed
     header = struct.pack('!HHHHHH', qid, 0x8180, 1, 1, 0, 0)
     record = struct.pack('!HHIH', 0xC00C, TYPE_A, CLASS_IN, ttl) + rdata
@@ -168,6 +184,11 @@ class Resolver:
         reply = answer(packet, self.table, self.ttl)
         if reply is not None:
             sock.sendto(reply, peer)
+            return
+        parsed = parse_question(packet)
+        if parsed is not None and parsed[1] in self.table:
+            # 已知 mesh 名但非 A 查询，已经由 answer() 处理；这里只兜底防泄漏
+            sock.sendto(empty_answer(packet), peer)
             return
         upstream = self.forward(packet)
         sock.sendto(upstream if upstream else refusal(packet), peer)
