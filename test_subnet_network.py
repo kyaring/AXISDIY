@@ -23,6 +23,7 @@ def until(check, timeout=30):
 
 def exercise(axis,tmp,launch,run):
     py = [sys.executable,'-B']
+    exit_test = os.environ.get('SC_TEST_EXIT') == '1'
     cert,key = tmp/'cert',tmp/'key'
     run('openssl','req','-x509','-newkey','rsa:2048','-nodes','-days','1','-subj','/CN=lab',
         '-addext','subjectAltName=IP:192.0.2.1,IP:172.20.10.2','-keyout',key,'-out',cert)
@@ -56,7 +57,7 @@ def exercise(axis,tmp,launch,run):
            '--root',root,'--key',key,'--cert',cert,'--bind','192.0.2.1','--public-origin',url)
     Path('/run/axis').mkdir(exist_ok=True)
     mount=['unshare','-m','--propagation','private','sh','-ec','mount -t tmpfs tmpfs /run/axis && exec "$@"','sh']
-    if os.environ.get('SC_TEST_EXIT') == '1':
+    if exit_test:
         for node in ('home', 'mobile'):
             run('sysctl', '-qw', 'net.ipv4.ip_forward=0', 'net.ipv4.conf.all.rp_filter=1', ns=node)
     def start_agent():
@@ -91,7 +92,7 @@ def exercise(axis,tmp,launch,run):
             return launch(node,'sh','-c','exec "$@" < "$0"',tokenfile,*args,'--token')
         return launch(node,*args)
     for node in ('home','mobile','web'):
-        owner='bob' if node=='web' else 'alice'
+        owner='bob' if node=='web' and not exit_test else 'alice'
         page=web('/tokens',owner,'-d','csrf='+csrf('/devices',owner))
         token=re.search('<code>([^<]+)',page)[1]
         processes[node]=start_client(node,token)
@@ -117,9 +118,9 @@ def exercise(axis,tmp,launch,run):
     def grant(owner='alice',node='mobile',action='grant',proto='tcp',port=8443):
         return web('/subnet-'+action,owner,'-o','/dev/null','-w','%{http_code}','-d',
                    f'csrf={csrf("/devices",owner)}&consumer={ids[node]}&prefix=172.20.10.0/24&proto={proto}&port={port}')
-    if os.environ.get('SC_TEST_EXIT') == '1':
+    if exit_test:
         from test_exit_network import mesh_acceptance
-        mesh_acceptance(tmp, run, web, admin, ids, probe, admin_action, grant, client, processes, start_client, agent)
+        mesh_acceptance(tmp, run, web, admin, ids, probe, admin_action, grant, client, processes, start_client, agent, db)
         db.close()
         return
     for n in ('home','mobile'):

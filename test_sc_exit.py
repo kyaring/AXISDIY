@@ -250,6 +250,19 @@ class PairingTests(unittest.TestCase):
             sc_exit.approve(db, peers[4], common)
             self.assertEqual(db.execute('SELECT SUM(approved) FROM sc_exit_nodes').fetchone()[0], 5)
 
+    def test_five_disjoint_pairs_all_reach_the_lease_compiler(self):
+        ids = [self.dev('alice', f'node{i}', f'{i:02x}' * 32) for i in range(10)]
+        pairs = list(zip(ids[::2], ids[1::2]))
+        with self.store.transaction() as db:
+            for gateway, consumer in pairs:
+                sc_exit.request(db, gateway, consumer, owner='alice')
+                sc_exit.approve(db, gateway, consumer)
+            devices = {row['id']: dict(row) for row in db.execute('SELECT * FROM sc_devices')}
+            entries = sc_exit.compile_entries(db, devices)
+            addresses = {ident: str(ipaddress.IPv4Interface(d['address']).ip) for ident, d in devices.items()}
+            self.assertCountEqual([(e['gateway'], e['consumer']) for e in entries],
+                                  [(addresses[g], addresses[c]) for g, c in pairs])
+
     def test_compile_entries_caps_pairings(self):
         # 超过上限的配对不能下发给客户端：那会让整个租约应用失败
         gateway = self.dev('alice', 'exit', '9' * 64)
