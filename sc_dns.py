@@ -122,7 +122,11 @@ def refusal(packet):
 class Resolver:
     """Local DNS server: authoritative for mesh names, forwarding everything else."""
 
-    def __init__(self, table, upstream=('1.1.1.1', '8.8.8.8'), port=53, ttl=30, upstream_port=53):
+    # 53 常被局域网 DNS（dnsmasq、systemd-resolved、dnsfake 等）占用，
+    # 逐个退避，任何一个可用即可，绝不因为冲突而静默放弃整条功能。
+    BIND_CANDIDATES = (('127.0.0.53', 53), ('127.0.0.53', 5353), ('127.0.0.1', 5353), ('127.0.0.1', 5399))
+
+    def __init__(self, table, upstream=('1.1.1.1', '8.8.8.8'), port=None, ttl=30, upstream_port=53):
         self.table = dict(table)
         self.upstream = tuple(upstream)
         self.upstream_port = upstream_port
@@ -130,14 +134,24 @@ class Resolver:
         self.ttl = ttl
         self.stopped = threading.Event()
         self.sock = None
+        self.address = None
 
     def bind(self):
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        sock.bind(('127.0.0.53', self.port))
-        sock.settimeout(0.5)
-        self.sock = sock
-        return sock
+        candidates = [('127.0.0.53', self.port)] if self.port else list(self.BIND_CANDIDATES)
+        errors = []
+        for address, port in candidates:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                sock.bind((address, port))
+            except OSError as error:
+                sock.close()
+                errors.append(f'{address}:{port} {error.strerror}')
+                continue
+            sock.settimeout(0.5)
+            self.sock = sock
+            self.address = (address, port)
+            return sock
+        raise OSError('no DNS address available: ' + '; '.join(errors))
 
     def serve_forever(self):
         sock = self.sock or self.bind()

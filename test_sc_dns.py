@@ -111,6 +111,41 @@ class CompileTests(unittest.TestCase):
         self.assertNotEqual(alice['db.axis'], bob['db.axis'], '同名不同账户必须解析到各自地址')
 
 
+class BindTests(unittest.TestCase):
+    def test_falls_back_when_the_preferred_port_is_taken(self):
+        # 局域网 DNS 常绑定 *:53，此时 127.0.0.53:53 不可用，必须退避而不是失败
+        squatter = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        squatter.bind(('0.0.0.0', 0))
+        squatter.settimeout(0.5)
+        self.addCleanup(squatter.close)
+        taken = squatter.getsockname()[1]
+        class Stub(sc_dns.Resolver):
+            BIND_CANDIDATES = (('127.0.0.53', taken), ('127.0.0.53', 0))
+        resolver = Stub({'a.axis': '10.78.0.1'})
+        sock = resolver.bind()
+        self.addCleanup(resolver.stop)
+        self.assertNotEqual(sock.getsockname()[1], taken, '必须避开被占用的端口')
+        self.assertIsNotNone(resolver.address)
+
+    def test_reports_every_failure_when_nothing_binds(self):
+        squatter = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        squatter.bind(('0.0.0.0', 0))
+        self.addCleanup(squatter.close)
+        taken = squatter.getsockname()[1]
+        class Stub(sc_dns.Resolver):
+            BIND_CANDIDATES = (('127.0.0.53', taken),)
+        resolver = Stub({'a.axis': '10.78.0.1'})
+        with self.assertRaises(OSError) as caught:
+            resolver.bind()
+        self.assertIn(str(taken), str(caught.exception))
+
+    def test_explicit_port_is_honoured(self):
+        resolver = sc_dns.Resolver({'a.axis': '10.78.0.1'}, port=0)
+        sock = resolver.bind()
+        self.addCleanup(resolver.stop)
+        self.assertEqual(resolver.address[0], '127.0.0.53')
+
+
 class LiveResolverTests(unittest.TestCase):
     def test_resolves_mesh_names_and_forwards_the_rest(self):
         table = {'laptop.axis': '10.78.0.7'}

@@ -390,14 +390,16 @@ class Client(Mesh):
             self.dns = sc_dns.Resolver(table)
             try:
                 self.dns.bind()
-            except OSError:
+            except OSError as error:
+                # 保留失败原因，供 status 排查；数据面不受影响
                 self.dns = None
+                self.dns_state = {'error': str(error)}
                 return
             import threading
             threading.Thread(target=self.dns.serve_forever, daemon=True).start()
         else:
             self.dns.table = dict(table)
-        self.dns_state = dict(table)
+        self.dns_state = dict(table, listening='%s:%d' % self.dns.address)
 
     def apply(self, config):
         try:
