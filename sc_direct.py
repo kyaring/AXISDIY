@@ -535,15 +535,17 @@ class Client(Mesh):
         ns = max(0, min(remaining, cfg['expires'] - time.time()))
         if exit_rows:
             from sc_subnet_runtime import firewall as base_firewall
-            try:
-                base_firewall([], self.own, mesh, ns)
-            except BaseException:
-                pass
+            # 冲刷失败必须抛出：静默忽略会让已撤销的授权继续放行
+            base_firewall([], self.own, mesh, ns)
             nft = '\n'.join(sc_exit.firewall(exit_rows, self.own, mesh, ns))
             if nft.strip():
                 sp.run(['nft', '-f', '-'], input=nft + '\n', text=True, check=True, timeout=5)
         else:
+            # 拆除 NAT 的同时必须清掉路由规则与残留接口，否则下一次 install
+            # 会因 "rule range already in use" 永久失败
             sc_exit.teardown_rules()
+            if not self.host_network:
+                sc_exit.cleanup()
         acl(cfg['rules'],min(remaining, cfg['expires']-time.time()), entries, self.own, mesh,dedicated=not self.host_network)
 
 

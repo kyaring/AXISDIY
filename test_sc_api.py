@@ -207,6 +207,32 @@ def run(root):
             assert row and row['attempts'] == 1 and row['next_try'] > int(time.time()), dict(row) if row else None
             print('投递成功且签名匹配；失败进入退避重试')
 
+            print('== 令牌不得自我提权')
+            status, body, _ = call('POST','/api/v1/tokens',
+                                   {'name':'weak','scopes':['devices:write']}, token=admin_token)
+            assert status == 200, body
+            weak = body['token']
+            # 用弱令牌尝试签发 admin 令牌：必须被拒绝
+            status, body, _ = call('POST','/api/v1/tokens',
+                                   {'name':'escalate','scopes':['admin']}, token=weak)
+            assert status == 403, f'弱令牌竟然签出了 admin 令牌: {status} {body}'
+            # 同类：不得签发超出自身的作用域
+            status, body, _ = call('POST','/api/v1/tokens',
+                                   {'name':'more','scopes':['accounts:write']}, token=weak)
+            assert status == 403, f'弱令牌越界签发: {status}'
+            # 子集内的签发仍然可用
+            status, body, _ = call('POST','/api/v1/tokens',
+                                   {'name':'subset','scopes':['devices:read']}, token=weak)
+            assert status == 200, body
+            print('越界签发被拒，子集签发正常')
+
+            print('== 改角色需要 admin 作用域')
+            with store.transaction() as db:
+                accounts_token = sc_api.issue(db, 'admin', 'acct', ['accounts:write'], 5)
+            status, body, _ = call('POST','/api/v1/accounts/bob/role', {'role':'admin'}, token=accounts_token)
+            assert status == 403, f'accounts:write 不应能改角色: {status} {body}'
+            print('accounts:write 改角色被拒')
+
             print('REST API PASSED')
         finally:
             proc.terminate()

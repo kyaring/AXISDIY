@@ -152,6 +152,8 @@ class Resolver:
         self.stopped = threading.Event()
         self.sock = None
         self.address = None
+        # 每个请求起线程，但必须封顶：否则一次 UDP 洪泛就能耗尽线程
+        self.slots = threading.BoundedSemaphore(64)
 
     def bind(self):
         candidates = [('127.0.0.53', self.port)] if self.port else list(self.BIND_CANDIDATES)
@@ -179,7 +181,15 @@ class Resolver:
                 continue
             except OSError:
                 break
-            threading.Thread(target=self.handle, args=(sock, packet, peer), daemon=True).start()
+            if not self.slots.acquire(blocking=False):
+                continue  # 过载时直接丢弃，DNS 客户端会自行重试
+            threading.Thread(target=self._guarded, args=(sock, packet, peer), daemon=True).start()
+
+    def _guarded(self, sock, packet, peer):
+        try:
+            self.handle(sock, packet, peer)
+        finally:
+            self.slots.release()
 
     def handle(self, sock, packet, peer):
         reply = answer(packet, self.table, self.ttl)
@@ -195,12 +205,19 @@ class Resolver:
         sock.sendto(upstream if upstream else refusal(packet), peer)
 
     def forward(self, packet):
+        if len(packet) < 2:
+            return None
+        sent = packet[:2]
         for server in self.upstream:
             try:
                 with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
                     client.settimeout(2)
                     client.sendto(packet, (server, self.upstream_port))
-                    return client.recvfrom(4096)[0]
+                    while True:
+                        reply = client.recvfrom(4096)[0]
+                        # 事务 ID 必须匹配，避免本地伪造响应被当作上游答案
+                        if reply[:2] == sent:
+                            return reply
             except OSError:
                 continue
         return None

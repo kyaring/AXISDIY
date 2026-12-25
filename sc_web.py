@@ -415,10 +415,15 @@ class Console(Handler):
                         '<label>设备 ID（逗号分隔）<input required name="devices" placeholder="3,7,12"></label>',
                         '保存标签')
                     + view.table(['标签','成员设备','操作'], tag_rows, '暂无标签'))
+                # 按规则内容删除，不用下标：两个会话并发时下标会指向别的规则
                 rule_rows = [(escape(r['src']), escape(r['dst']), escape(', '.join(r['ports'])),
                               view.confirmation('删除', self.form(s,'policy-rule-delete',
-                                  f'<input type="hidden" name="index" value="{i}">', '确认删除')))
-                             for i, r in enumerate(doc['rules'])]
+                                  '<input type="hidden" name="src" value="%s">'
+                                  '<input type="hidden" name="dst" value="%s">'
+                                  '<input type="hidden" name="ports" value="%s">'
+                                  % (escape(r['src']), escape(r['dst']), escape(','.join(r['ports']))),
+                                  '确认删除')))
+                             for r in doc['rules']]
                 body += view.section('策略规则',
                     '<p>选择器：<code>tag:名称</code>、<code>device:ID</code> 或 <code>*</code>；端口写 <code>tcp:443</code> 或 <code>udp:1000-2000</code>，多个用逗号分隔。<strong>默认拒绝</strong>：只有命中规则或显式授权的流量才放行。</p>'
                     + self.form(s, 'policy-rule',
@@ -635,7 +640,8 @@ class Console(Handler):
                     if self.path == '/api-token':
                         scopes = fields.get('scope') or ['devices:read']
                         scopes = scopes if isinstance(scopes, list) else [scopes]
-                        created = sc_api.issue(db, owner, fields.get('name'), scopes, int(fields.get('days', 90)))
+                        created = sc_api.issue(db, owner, fields.get('name'), scopes,
+                                               int(fields.get('days', 90)), grantor={'admin'})
                         self.server.new_token = created
                         sc_devices.audit(db, owner, '创建 API 令牌', fields.get('name', ''))
                     elif self.path == '/api-token-revoke':
@@ -648,9 +654,11 @@ class Console(Handler):
                         self.server.new_hook_secret = secret
                         sc_devices.audit(db, owner, '添加 Webhook', fields.get('url', ''))
                     else:
+                        hook = int(fields['id'])
                         if db.execute('DELETE FROM sc_webhooks WHERE id=? AND owner=?',
-                                      (int(fields['id']), owner)).rowcount != 1:
+                                      (hook, owner)).rowcount != 1:
                             raise ValueError('unknown webhook')
+                        db.execute('DELETE FROM sc_webhook_queue WHERE hook=?', (hook,))
                         sc_devices.audit(db, owner, '删除 Webhook', fields['id'])
                 elif self.path in ('/policy-tag','/policy-tag-delete','/policy-rule','/policy-rule-delete'):
                     import sc_policy
@@ -662,28 +670,34 @@ class Console(Handler):
                         own = {r[0] for r in db.execute('SELECT id FROM sc_devices WHERE owner=? AND legacy_role IS NULL', (owner,))}
                         if not set(ids) <= own:
                             raise PermissionError
+                        # 限制单个标签的设备数量，避免一次 POST 塞入上千个 id
+                        if len(ids) > 4096:
+                            raise ValueError('too many tag members')
                         doc['tags'][fields['tag']] = ids
-                        sc_policy.store(db, owner, doc)
-                        sc_devices.audit(db, owner, '保存标签', fields['tag'])
+                        if sc_policy.store(db, owner, doc):
+                            sc_devices.audit(db, owner, '保存标签', fields['tag'])
                     elif self.path == '/policy-tag-delete':
-                        doc['tags'].pop(fields.get('tag'), None)
-                        sc_policy.store(db, owner, doc)
-                        sc_devices.audit(db, owner, '删除标签', fields.get('tag',''))
+                        if doc['tags'].pop(fields.get('tag'), None) is None:
+                            raise ValueError('tag not found')
+                        if sc_policy.store(db, owner, doc):
+                            sc_devices.audit(db, owner, '删除标签', fields.get('tag',''))
                     elif self.path == '/policy-rule':
                         doc['rules'].append({'src': fields.get('src'), 'dst': fields.get('dst'),
                                              'ports': [x.strip() for x in str(fields.get('ports','')).split(',') if x.strip()]})
-                        sc_policy.store(db, owner, doc)
-                        sc_devices.audit(db, owner, '添加策略规则', f"{fields.get('src')} -> {fields.get('dst')}")
+                        if sc_policy.store(db, owner, doc):
+                            sc_devices.audit(db, owner, '添加策略规则', f"{fields.get('src')} -> {fields.get('dst')}")
                     else:
-                        try:
-                            index = int(fields.get('index','-1'))
-                        except ValueError:
-                            raise ValueError
-                        if not 0 <= index < len(doc['rules']):
-                            raise ValueError
-                        doc['rules'].pop(index)
-                        sc_policy.store(db, owner, doc)
-                        sc_devices.audit(db, owner, '删除策略规则', str(index))
+                        wanted = {'src': fields.get('src'), 'dst': fields.get('dst'),
+                                  'ports': [x.strip() for x in str(fields.get('ports','')).split(',') if x.strip()]}
+                        before = len(doc['rules'])
+                        doc['rules'] = [r for r in doc['rules']
+                                        if not (r['src'] == wanted['src'] and r['dst'] == wanted['dst']
+                                                and r['ports'] == wanted['ports'])]
+                        if len(doc['rules']) == before:
+                            raise ValueError('rule not found')
+                        changed = sc_policy.store(db, owner, doc)
+                        if changed:
+                            sc_devices.audit(db, owner, '删除策略规则', f"{wanted['src']} -> {wanted['dst']}")
                 elif self.path in ('/exit-request', '/admin/exit-approve', '/exit-revoke'):
                     import sc_exit
                     if self.path == '/exit-request':
@@ -694,7 +708,9 @@ class Console(Handler):
                         sc_exit.approve(db, int(fields['device']), int(fields['consumer']))
                         sc_devices.audit(db, owner, '批准出口节点', f"{fields['device']}->{fields['consumer']}")
                     else:
-                        sc_exit.revoke(db, int(fields['device']), int(fields.get('consumer', 0)) or None)
+                        # 必须带归属：否则任何登录用户都能删别人的出口配对
+                        sc_exit.revoke(db, int(fields['device']), int(fields.get('consumer', 0)) or None,
+                                       owner=owner)
                         sc_devices.audit(db, owner, '撤销出口节点', fields.get('device', ''))
                 elif self.path == '/tokens':
                     token = secrets.token_urlsafe(32)

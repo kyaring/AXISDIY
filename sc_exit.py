@@ -17,6 +17,7 @@ import ipaddress as ip
 import json
 import subprocess as sp
 
+MAX_PAIRINGS = 4
 RULE_START = 17960
 RULE_END = 18020
 
@@ -40,8 +41,8 @@ def cleanup():
     for link in links():
         if link['ifname'].startswith('axex'):
             result = sp.run(['ip', 'link', 'del', link['ifname']], capture_output=True, text=True, timeout=5)
-            current = {x['ifname'] for x in links()}
-            if result.returncode and link['ifname'] in current:
+            # 删除成功或接口已不存在都算成功；只有删完仍在才报错
+            if result.returncode and link['ifname'] in {x['ifname'] for x in links()}:
                 raise OSError(result.stderr.strip())
 
 
@@ -66,7 +67,7 @@ def normalized(entries, own, protected=()):
         entry['interface'] = 'axex' + hashlib.sha256(' '.join(key).encode()).hexdigest()[:10]
         entry['kind'] = 'exit'
         out.append(entry)
-    if len(out) > 4:
+    if len(out) > MAX_PAIRINGS:
         raise ValueError('too many exit node pairings')
     return out
 
@@ -182,16 +183,31 @@ def approve(db, gateway, consumer):
         db.execute('UPDATE sc_policy SET desired=desired+1')
 
 
-def revoke(db, gateway, consumer=None):
+def revoke(db, gateway, consumer=None, owner=None):
+    """Remove a pairing. Without `owner` this is an operator action on any device.
+
+    Callers acting on behalf of a user must pass `owner` so one account cannot
+    delete another account's exit pairings.
+    """
+    args = [gateway] + ([consumer] if consumer is not None else [])
     query = 'DELETE FROM sc_exit_nodes WHERE device=?' + (' AND consumer=?' if consumer is not None else '')
-    changed = db.execute(query, (gateway, consumer) if consumer is not None else (gateway,)).rowcount
+    if owner is not None:
+        query += ' AND device IN (SELECT id FROM sc_devices WHERE owner=?)'
+        args.append(owner)
+    changed = db.execute(query, tuple(args)).rowcount
     if changed:
         db.execute('UPDATE sc_policy SET desired=desired+1')
+    elif owner is not None:
+        raise PermissionError('exit pairing not found for this account')
 
 
 def compile_entries(db, devices):
-    """Live pairings for this lease, re-validated on every renewal."""
-    rows = db.execute('SELECT device,consumer FROM sc_exit_nodes WHERE approved=1')
+    """Live pairings for this lease, re-validated on every renewal.
+
+    Capped at MAX_PAIRINGS: normalized() rejects more than that, and shipping an
+    oversized set would make the whole lease apply fail on the client.
+    """
+    rows = db.execute('SELECT device,consumer FROM sc_exit_nodes WHERE approved=1').fetchall()
     out = []
     for gateway, consumer in rows:
         if gateway not in devices or consumer not in devices:
@@ -199,6 +215,8 @@ def compile_entries(db, devices):
         a, b = devices[gateway], devices[consumer]
         if a['owner'] != b['owner'] or gateway == consumer:
             continue
+        if len(out) >= MAX_PAIRINGS:
+            break
         out.append({'gateway': str(ip.IPv4Interface(a['address']).ip),
                     'consumer': str(ip.IPv4Interface(b['address']).ip)})
     return out

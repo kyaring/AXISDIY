@@ -156,7 +156,12 @@ def run(root, lifecycle=False):
             assert doc['rules'] and doc['rules'][0]['ports'] == ['tcp:443'], doc
             # 普通用户无权改策略
             assert request('/policy-tag',dict(tag='x',devices='1',csrf=ca),a)[0]==403
-            assert request('/policy-rule-delete',dict(index='0',csrf=ac),admin)[0]==303
+            # 按规则内容删除（不再依赖下标，避免并发时删错）
+            assert request('/policy-rule-delete',dict(src='tag:web',dst='*',ports='tcp:443',csrf=ac),admin)[0]==303
+            assert request('/policy-rule-delete',dict(src='tag:web',dst='*',ports='tcp:443',csrf=ac),admin)[0]==400
+            with store.transaction() as db:
+                import sc_policy
+                assert sc_policy.load(db,'admin')['rules']==[]
             assert request('/policy-tag-delete',dict(tag='web',csrf=ac),admin)[0]==303
             assert request('/webhook',dict(url='https://example.com/h',event='device.retired',csrf=ac),admin)[0]==303
             assert request('/webhook',dict(url='http://plain.example.com/h',event='device.retired',csrf=ac),admin)[0]==400

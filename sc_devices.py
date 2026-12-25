@@ -79,6 +79,10 @@ def rename(db, owner, device_id, name):
     db.execute('UPDATE sc_policy SET desired=desired+1')
 
 
+def present(db, table):
+    return db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone() is not None
+
+
 def retire(db, device_id, owner=None):
     where = 'id=?' if owner is None else 'id=? AND owner=?'
     args = (device_id,) if owner is None else (device_id, owner)
@@ -86,6 +90,16 @@ def retire(db, device_id, owner=None):
         raise PermissionError
     if db.execute('INSERT OR IGNORE INTO sc_retired VALUES(?)', (device_id,)).rowcount:
         db.execute('DELETE FROM sc_grants WHERE src=? OR dst=?', (device_id, device_id))
+        # 设备的衍生关系必须一起清掉，否则表里留下永远不生效的死数据，
+        # 管理页还会继续展示它们。表不存在时说明对应模块未启用，跳过即可。
+        # 列名逐一核对过：sc_exit_nodes 有 device/consumer，其余只有单列
+        for table, column in (('sc_exit_nodes', 'device'), ('sc_exit_nodes', 'consumer'),
+                              ('sc_subnet_consumers', 'consumer'),
+                              ('sc_subnets', 'device'),
+                              ('sc_tcp_candidates', 'device')):
+            if not present(db, table):
+                continue
+            db.execute(f'DELETE FROM {table} WHERE {column}=?', (device_id,))
         db.execute('UPDATE sc_policy SET desired=desired+1')
 
 

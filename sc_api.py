@@ -40,14 +40,21 @@ def schema(db):
         next_try INTEGER NOT NULL, last_error TEXT)''')
 
 
-def issue(db, owner, name, scopes, days=90):
-    """Create a token. The plaintext is returned once and never stored."""
+def issue(db, owner, name, scopes, days=90, grantor=None):
+    """Create a token. The plaintext is returned once and never stored.
+
+    `grantor` is the scope set of the token signing this one. A token must never
+    mint scopes it does not hold, or any devices:write token could promote
+    itself to admin.
+    """
     name = (name or '').strip()
     if not 1 <= len(name) <= 64:
         raise ValueError('invalid token name')
     wanted = set(scopes)
     if not wanted or not wanted <= set(SCOPES):
         raise ValueError('invalid scopes')
+    if grantor is not None and not allows(grantor, None, wanted):
+        raise PermissionError('cannot grant scopes beyond the calling token')
     if not 1 <= days <= TOKEN_MAX_AGE // 86400:
         raise ValueError('invalid lifetime')
     token = 'axis_' + secrets.token_urlsafe(32)
@@ -69,8 +76,26 @@ def verify(db, token):
     return row['owner'], set(row['scopes'].split())
 
 
-def allows(scopes, needed):
-    return 'admin' in scopes or needed in scopes
+# 写权限蕴含对应的读权限：能改设备的人必然要能先读设备。
+IMPLIED = {'devices:write': {'devices:read'},
+           'accounts:write': {'accounts:read'}}
+
+
+def grantable(scopes):
+    """Scopes a token may hand out, including what its own scopes imply."""
+    allowed = set(scopes)
+    for scope in list(allowed):
+        allowed |= IMPLIED.get(scope, set())
+    return allowed
+
+
+def allows(scopes, needed, wanted=None):
+    """`admin` covers everything; otherwise the caller must hold what it grants."""
+    if 'admin' in scopes:
+        return True
+    if wanted is not None:
+        return set(wanted) <= grantable(scopes)
+    return needed in scopes
 
 
 def revoke(db, owner, token_id):

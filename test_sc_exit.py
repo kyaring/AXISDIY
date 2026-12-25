@@ -190,6 +190,35 @@ class PairingTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 sc_exit.request(db, a, a)
 
+    def test_revoke_requires_ownership(self):
+        a = self.dev('alice', 'exit', 'a'*64)
+        b = self.dev('alice', 'user', 'b'*64)
+        with self.store.transaction() as db:
+            sc_exit.schema(db)
+            sc_exit.request(db, a, b)
+            sc_exit.approve(db, a, b)
+            # bob 不能用 owner 参数删掉 alice 的配对
+            with self.assertRaises(PermissionError):
+                sc_exit.revoke(db, a, b, owner='bob')
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM sc_exit_nodes').fetchone()[0], 1,
+                             '跨账户撤销必须无效')
+            # 正常归属可以撤销
+            sc_exit.revoke(db, a, b, owner='alice')
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM sc_exit_nodes').fetchone()[0], 0)
+
+    def test_compile_entries_caps_pairings(self):
+        # 超过上限的配对不能下发给客户端：那会让整个租约应用失败
+        gateway = self.dev('alice', 'exit', '9' * 64)
+        consumers = [self.dev('alice', f'c{index}', ('%02x' % index) * 32) for index in range(10)]
+        with self.store.transaction() as db:
+            sc_exit.schema(db)
+            for consumer in consumers:
+                db.execute('INSERT OR IGNORE INTO sc_exit_nodes(device,consumer,approved,requested) VALUES(?,?,1,0)',
+                           (gateway, consumer))
+            devices = {r['id']: dict(r) for r in db.execute('SELECT * FROM sc_devices')}
+            compiled = sc_exit.compile_entries(db, devices)
+            self.assertLessEqual(len(compiled), sc_exit.MAX_PAIRINGS)
+
     def test_compile_drops_unapproved_and_cross_owner(self):
         a = self.dev('alice', 'exit', 'f'*64)
         b = self.dev('alice', 'user', '1'*64)

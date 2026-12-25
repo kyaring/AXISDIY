@@ -30,7 +30,7 @@ def routes():
         ('DELETE', '/api/v1/tokens/{id}', 'devices:write', 'revoke_token'),
         ('GET', '/api/v1/accounts', 'accounts:read', 'list_accounts'),
         ('POST', '/api/v1/accounts/{owner}/disabled', 'accounts:write', 'disable_account'),
-        ('POST', '/api/v1/accounts/{owner}/role', 'accounts:write', 'set_role'),
+        ('POST', '/api/v1/accounts/{owner}/role', 'admin', 'set_role'),
         ('GET', '/api/v1/capacity', 'devices:read', 'get_capacity'),
         ('POST', '/api/v1/capacity', 'admin', 'set_capacity'),
         ('GET', '/api/v1/webhooks', 'admin', 'list_hooks'),
@@ -134,7 +134,8 @@ class Api:
         import sc_api
         data = data or {}
         token = sc_api.issue(self.db, self.owner, data.get('name', 'api'),
-                             data.get('scopes') or ['devices:read'], int(data.get('days', 90)))
+                             data.get('scopes') or ['devices:read'], int(data.get('days', 90)),
+                             grantor=self.scopes)
         return {'token': token}
 
     def revoke_token(self, params, data):
@@ -194,9 +195,12 @@ class Api:
         return {'secret': secret}
 
     def delete_hook(self, params, data):
+        hook = int(params['id'])
         if self.db.execute('DELETE FROM sc_webhooks WHERE id=? AND owner=?',
-                           (int(params['id']), self.owner)).rowcount != 1:
+                           (hook, self.owner)).rowcount != 1:
             raise ApiError(404, 'webhook not found')
+        # 队列里的待投递行必须一起删掉，否则会成为永久孤儿被每轮扫描
+        self.db.execute('DELETE FROM sc_webhook_queue WHERE hook=?', (hook,))
         return {'deleted': True}
 
 
