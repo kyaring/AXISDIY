@@ -93,8 +93,6 @@ class ConsumerRoutingTests(Harness):
         for call in rule_calls:
             if 'ipproto' in call:
                 self.assertNotIn('from', call, '出口规则不能限定源地址')
-        print_ok = True
-        self.assertTrue(print_ok)
 
     def test_encapsulation_destination_bypasses_the_exit_table(self):
         # 封装包必须走主表：出口 overlay 地址与公网地址都要有例外规则
@@ -130,7 +128,8 @@ class FirewallTests(unittest.TestCase):
         self.assertIn('masquerade', joined)
         self.assertIn('ip saddr 10.78.0.2', joined)
         self.assertIn('oifname "eth0"', joined)
-        self.assertTrue(any('forward' in l and 'drop' in l for l in lines), '出口端需要有终结 drop')
+        filters = sc_exit.filter_rules(entries, '10.78.0.1', 60)
+        self.assertTrue(any('forward' in line and 'drop' in line for line in filters))
 
     def test_consumer_installs_no_nat(self):
         entries = [{'consumer': '10.78.0.2', 'gateway': '10.78.0.1', 'interface': 'axex1'}]
@@ -211,6 +210,29 @@ class PairingTests(unittest.TestCase):
             # 正常归属可以撤销
             sc_exit.revoke(db, a, b, owner='alice')
             self.assertEqual(db.execute('SELECT COUNT(*) FROM sc_exit_nodes').fetchone()[0], 0)
+
+    def test_caller_cannot_request_a_pair_owned_by_another_account(self):
+        a = self.dev('alice', 'exit', 'a'*64)
+        b = self.dev('alice', 'user', 'b'*64)
+        with self.store.transaction() as db, self.assertRaises(PermissionError):
+            sc_exit.request(db, a, b, owner='bob')
+
+    def test_pairing_limit_counts_both_roles_and_preserves_pending_request(self):
+        devices = [self.dev('alice', f'node{i}', f'{i:02x}' * 32) for i in range(7)]
+        common, *peers = devices
+        with self.store.transaction() as db:
+            for peer in peers[:4]:
+                sc_exit.request(db, common, peer)
+                sc_exit.approve(db, common, peer)
+            sc_exit.request(db, peers[4], common)
+            with self.assertRaises(sc_exit.PairingLimitError):
+                sc_exit.approve(db, peers[4], common)
+            sc_exit.request(db, peers[4], peers[5])
+            sc_exit.approve(db, peers[4], peers[5])
+            self.assertEqual(db.execute('SELECT SUM(approved) FROM sc_exit_nodes').fetchone()[0], 5)
+            sc_exit.revoke(db, common, peers[0])
+            sc_exit.approve(db, peers[4], common)
+            self.assertEqual(db.execute('SELECT SUM(approved) FROM sc_exit_nodes').fetchone()[0], 5)
 
     def test_compile_entries_caps_pairings(self):
         # 超过上限的配对不能下发给客户端：那会让整个租约应用失败

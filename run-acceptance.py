@@ -12,7 +12,7 @@ p=argparse.ArgumentParser()
 p.add_argument('commit')
 p.add_argument('engine',type=Path)
 p.add_argument('evidence',type=Path)
-p.add_argument('--kind',choices=['auto','explicit','udp','subnet-auto','subnet-tcp','subnet-udp'],required=True)
+p.add_argument('--kind',choices=['auto','explicit','udp','subnet-auto','subnet-tcp','subnet-udp','exit'],required=True)
 a=p.parse_args()
 for command in ('git','tar','unshare','ip','nft','openssl','curl','tcpdump','ss'):
     if shutil.which(command) is None:
@@ -30,9 +30,12 @@ with (root/'source.tar').open('wb') as f:
     sp.run(['git','-C',str(repo),'archive',commit],stdout=f,check=True)
 sp.run(['tar','-xf',str(root/'source.tar'),'-C',str(source)],check=True)
 env=os.environ.copy()
-for name in ('SC_TEST_TCP','SC_TEST_TCP_AUTO','SC_TEST_OUTER_UDP','SC_TEST_DIRECT','SC_SUBNET_TCP','SC_SUBNET_AUTO'):
+for name in ('SC_TEST_TCP','SC_TEST_TCP_AUTO','SC_TEST_OUTER_UDP','SC_TEST_DIRECT','SC_SUBNET_TCP','SC_SUBNET_AUTO','SC_TEST_EXIT'):
     env.pop(name,None)
-if a.kind.startswith('subnet'):
+if a.kind == 'exit':
+    script='test_subnet_network.py'
+    env['SC_TEST_EXIT']='1'
+elif a.kind.startswith('subnet'):
     script='test_subnet_network.py'
     if a.kind!='subnet-udp':env['SC_SUBNET_TCP']='1'
     if a.kind=='subnet-auto':env['SC_SUBNET_AUTO']='1'

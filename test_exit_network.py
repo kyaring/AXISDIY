@@ -1,189 +1,267 @@
-"""Exit node end-to-end using the real supervised helper.
+"""Exit payload acceptance with a consumer, a gateway and an independent WAN.
 
-The earlier script only exercised routing and NAT rules against bare TUN devices
-with nothing reading them, so it "passed" while zero packets moved. This test
-runs the actual helper (the same one the client spawns) in both namespaces, so
-the TUN is really pumped by the IPIP path.
-
-Topology:
-    consumer ns --veth(mesh)--> gateway ns --veth--> wan ns
-    gateway has a public address on the live receiver side.
-
-Requires root. Usage: python3 test_exit_network.py
+Run as root, or inside unshare -Urnm with a private tmpfs on /run.
 """
 import json
 import os
-import shutil
+from pathlib import Path
+import secrets
 import socket
 import subprocess as sp
 import sys
 import tempfile
-import threading
 import time
-from pathlib import Path
+from contextlib import ExitStack
+
+import sc_exit
 
 CONSUMER = '10.78.0.2'
 GATEWAY = '10.78.0.1'
-HERE = str(Path(__file__).resolve().parent)
+UPLINK = '10.99.1.1'
+WAN = '10.99.1.2'
+SCRIPT = Path(__file__).resolve()
+PYTHON = [sys.executable, '-B', str(SCRIPT)]
 
 
-def sh(*args, ns=None, check=True, input_text=None):
-    cmd = ['ip', 'netns', 'exec', str(ns)] + [str(a) for a in args] if ns else [str(a) for a in args]
-    result = sp.run(cmd, capture_output=True, text=True, timeout=20, input=input_text)
-    if check and result.returncode:
-        raise SystemExit('failed: %s\n%s' % (' '.join(cmd[:6]), result.stderr.strip()[:300]))
-    return result.stdout
+def receive(proto, address, payload, ready):
+    kind = socket.SOCK_STREAM if proto == 'tcp' else socket.SOCK_DGRAM
+    with socket.socket(socket.AF_INET, kind) as server:
+        server.settimeout(25)
+        server.bind((address, 0))
+        if proto == 'tcp':
+            server.listen(1)
+        ready.write_text(str(server.getsockname()[1]))
+        if proto == 'tcp':
+            conn, peer = server.accept()
+            with conn, conn.makefile('rb') as reader:
+                conn.settimeout(3)
+                seen = reader.read(len(payload))
+                if seen != payload:
+                    raise AssertionError(f'TCP receiver got {seen!r}')
+                conn.sendall(b'reply:' + seen)
+        else:
+            seen, peer = server.recvfrom(4096)
+            if seen != payload:
+                raise AssertionError(f'UDP receiver got {seen!r}')
+            server.sendto(b'reply:' + seen, peer)
+        print(json.dumps({'source': peer[0], 'payload': seen.decode()}))
 
 
-class Receiver:
-    def __init__(self, host='0.0.0.0'):
-        self.seen = []
-        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self.sock.bind((host, 0))
-        self.port = self.sock.getsockname()[1]
-        self.stopped = threading.Event()
-        threading.Thread(target=self.run, daemon=True).start()
+def send(proto, address, port, payload):
+    if proto == 'tcp':
+        with socket.create_connection((address, port), timeout=20) as conn:
+            conn.sendall(payload)
+            with conn.makefile('rb') as reader:
+                reply = reader.read()
+    else:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as conn:
+            conn.settimeout(3)
+            conn.connect((address, port))
+            conn.send(payload)
+            reply = conn.recv(4096)
+    if reply != b'reply:' + payload:
+        raise AssertionError(f'{proto} client got {reply!r}')
 
-    def run(self):
-        self.sock.settimeout(0.2)
-        while not self.stopped.is_set():
-            try:
-                payload, peer = self.sock.recvfrom(4096)
-            except (socket.timeout, OSError):
-                continue
-            self.seen.append((payload, peer[0]))
-            try:
-                self.sock.sendto(b'pong:' + payload, peer)
-            except OSError:
-                pass
 
-    def stop(self):
-        self.stopped.set()
+def cmd(*args, ns=None):
+    prefix = ['ip', 'netns', 'exec', ns] if ns else []
+    return sp.check_output([*prefix, *map(str, args)], text=True, timeout=25).strip()
+
+
+def stop(proc):
+    if proc.poll() is None:
+        proc.terminate()
         try:
-            self.sock.close()
-        except OSError:
-            pass
+            proc.wait(3)
+        except sp.TimeoutExpired:
+            proc.kill()
+            proc.wait()
 
 
-def start_helper(ns, state_path, entries, own, mesh):
-    state = Path(state_path)
-    state.write_text(json.dumps(dict(entries=entries, own=own, mesh=mesh, deadline=time.monotonic() + 3600)))
-    code = ('import sys;sys.path.insert(0,%r);from sc_subnet_runtime import supervise;supervise(%r)'
-            % (HERE, str(state)))
-    return sp.Popen(['ip', 'netns', 'exec', ns, sys.executable, '-B', '-c', code],
-                    stdout=sp.DEVNULL, stderr=sp.PIPE)
-
-
-def main():
-    if os.geteuid() != 0:
-        raise SystemExit('requires root for network namespaces')
-    lab = 'y%d' % (os.getpid() % 100000)
-    con, gw, wan = lab + 'c', lab + 'g', lab + 'w'
-    work = Path(tempfile.mkdtemp(dir='/run'))
-    helpers = []
+def round_trip(con, wan, address, expected_source, work, proto):
+    payload = f'axis-exit-{proto}-{secrets.token_hex(8)}'
+    ready = work / (payload + '.port')
+    receiver = sp.Popen(['ip', 'netns', 'exec', wan, *PYTHON, 'receive',
+                         proto, address, payload, ready], stdout=sp.PIPE, text=True)
     try:
-        for ns in (con, gw, wan):
-            sh('ip', 'netns', 'add', ns)
-
-        # consumer --(mesh veth)--> gateway --(uplink veth)--> wan
-        sh('ip', 'link', 'add', con + 'm', 'type', 'veth', 'peer', 'name', gw + 'c')
-        sh('ip', 'link', 'set', con + 'm', 'netns', con)
-        sh('ip', 'link', 'set', gw + 'c', 'netns', gw)
-        sh('ip', 'link', 'add', gw + 'u', 'type', 'veth', 'peer', 'name', wan + 'g')
-        sh('ip', 'link', 'set', gw + 'u', 'netns', gw)
-        sh('ip', 'link', 'set', wan + 'g', 'netns', wan)
-
-        # mesh 网络 10.78.0.0/16
-        sh('ip', 'addr', 'add', CONSUMER + '/32', 'dev', con + 'm', ns=con)
-        sh('ip', 'addr', 'add', GATEWAY + '/32', 'dev', gw + 'c', ns=gw)
-        sh('ip', 'link', 'set', con + 'm', 'up', ns=con)
-        sh('ip', 'link', 'set', gw + 'c', 'up', ns=gw)
-        # mesh 内互通（真实环境由 axis0 加密隧道承担，这里用 veth 直连）
-        sh('ip', 'route', 'add', GATEWAY + '/32', 'dev', con + 'm', 'src', CONSUMER, ns=con)
-        sh('ip', 'route', 'add', CONSUMER + '/32', 'dev', gw + 'c', 'src', GATEWAY, ns=gw)
-        sh('ip', 'link', 'set', 'lo', 'up', ns=con)
-        sh('ip', 'link', 'set', 'lo', 'up', ns=gw)
-        sh('ip', 'link', 'set', 'lo', 'up', ns=wan)
-
-        # 出口的公网上行
-        sh('ip', 'addr', 'add', '10.99.1.1/24', 'dev', gw + 'u', ns=gw)
-        sh('ip', 'addr', 'add', '10.99.1.2/24', 'dev', wan + 'g', ns=wan)
-        sh('ip', 'link', 'set', gw + 'u', 'up', ns=gw)
-        sh('ip', 'link', 'set', wan + 'g', 'up', ns=wan)
-        sh('ip', 'route', 'add', 'default', 'via', '10.99.1.2', ns=gw)
-        print('underlay ready', flush=True)
-
-        # 真实 helper：消费端负责把 TUN 里的包 IPIP 封送到 gateway
-        entry = {'consumer': CONSUMER, 'gateway': GATEWAY, 'interface': 'axex0',
-                 'kind': 'exit', 'outer': '10.99.1.1'}
-        helpers.append(start_helper(con, work / 'con.json', [entry], CONSUMER, con + 'm'))
-        helpers.append(start_helper(gw, work / 'gw.json', [entry], GATEWAY, gw + 'c'))
-        for _ in range(200):
-            if all(h.poll() is None for h in helpers) and {x['ifname'] for x in
-                    json.loads(sh('ip', '-j', 'link', ns=con))} >= {'axex0'}:
+        for _ in range(150):
+            if ready.exists() and ready.stat().st_size:
                 break
-            time.sleep(0.05)
-        time.sleep(0.5)
-
-        # 消费端路由 + gateway NAT
-        sys.path.insert(0, HERE)
-        import sc_exit
-        for ns, who in ((con, CONSUMER), (gw, GATEWAY)):
-            code = ('import sys;sys.path.insert(0,%r);import sc_exit;'
-                    'sc_exit.install([%s], %r, %r)' % (HERE, json.dumps(entry), who, con + 'm' if ns == con else gw + 'c'))
-            sp.run(['ip', 'netns', 'exec', ns, sys.executable, '-B', '-c', code], check=True, timeout=20)
-        rules = sp.run(['ip', 'netns', 'exec', gw, sys.executable, '-B', '-c',
-                        'import sys;sys.path.insert(0,%r);import sc_exit;'
-                        'print("\\n".join(sc_exit.firewall([%s], %r, %r, 3600)))'
-                        % (HERE, json.dumps(entry), GATEWAY, gw + 'c')],
-                       capture_output=True, text=True)
-        rules_file = work / 'exit.nft'
-        rules_file.write_text(rules.stdout)
-        assert 'masquerade' in rules.stdout, '未生成 NAT 规则: %s' % rules.stderr[:200]
-        sh('nft', '-f', str(rules_file), ns=gw)
-        sh('sysctl', '-qw', 'net.ipv4.ip_forward=1', ns=gw)
-
-        # 断言 1：普通应用（不绑源地址）选中出口
-        route = sh('ip', 'route', 'get', '10.99.1.2', 'ipproto', '17', ns=con)
-        assert 'axex0' in route, '流量没有选中出口: ' + route.strip()
-        # 断言 2 由真实载荷验证：若封装包回环，下面的接收端必然收不到任何东西，
-        # 因此不再用 ip route get（它不代表真实数据包的选择结果）。
-        print('业务流量已选中出口，进入真实载荷验证', flush=True)
-
-        # 断言 3：真实载荷 + SNAT 源地址 + 回包
-        receiver = Receiver()
-        got = []
-        for _ in range(5):
-            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            sock.settimeout(2)
-            try:
-                sock.sendto(b'exit-e2e', ('10.99.1.2', receiver.port))
-                got.append(sock.recv(2048))
-            except socket.timeout:
-                pass
-            finally:
-                sock.close()
-        time.sleep(0.4)
-        receiver.stop()
-        assert receiver.seen, '接收端收到 0 个包'
-        payload, source = receiver.seen[0]
-        assert payload == b'exit-e2e', '载荷不符: %r' % payload
-        assert source == '10.99.1.1', '源地址未被 NAT: %s' % source
-        assert got and got[0] == b'pong:exit-e2e', '回包未到达'
-        print('载荷 %r，SNAT 源 %s，回包正常' % (payload, source), flush=True)
-        print('EXIT NETWORK PASSED', flush=True)
+            if receiver.poll() is not None:
+                raise RuntimeError('WAN receiver exited before bind')
+            time.sleep(.02)
+        port = ready.read_text()
+        cmd(*PYTHON, 'send', proto, address, port, payload, ns=con)
+        out, _ = receiver.communicate(timeout=5)
+        if receiver.returncode:
+            raise RuntimeError(f'{proto} receiver exited {receiver.returncode}')
+        observation = json.loads(out)
+        if observation != {'source': expected_source, 'payload': payload}:
+            raise AssertionError(f'{proto} receiver got {observation}')
+        print(f'{proto.upper()} WAN received {payload} from {expected_source}, client verified reply', flush=True)
+        return dict(protocol=proto, **observation, reply='reply:' + payload)
     finally:
-        for helper in helpers:
-            helper.terminate()
-            try:
-                helper.wait(5)
-            except sp.TimeoutExpired:
-                helper.kill()
+        stop(receiver)
+
+
+def install(state):
+    from sc_direct import acl
+    cfg = json.loads(Path(state).read_text())
+    entries, own, mesh = cfg['entries'], cfg['own'], cfg['mesh']
+    sc_exit.install(entries, own, mesh)
+    acl([], 60, own=own, mesh=mesh, dedicated=True, exits=entries)
+
+
+def lab():
+    if os.geteuid() != 0:
+        raise SystemExit('requires root or a private user/network/mount namespace')
+    prefix = f'y{os.getpid()}'
+    con, gw, wan = (prefix + suffix for suffix in 'cgw')
+    with tempfile.TemporaryDirectory(dir='/run') as directory, ExitStack() as stack:
+        work = Path(directory)
         for ns in (con, gw, wan):
-            sp.run(['ip', 'netns', 'del', ns], capture_output=True, text=True)
-        shutil.rmtree(work, ignore_errors=True)
+            cmd('ip', 'netns', 'add', ns)
+            stack.callback(cmd, 'ip', 'netns', 'del', ns)
+            cmd('ip', 'link', 'set', 'lo', 'up', ns=ns)
+        for left, right, a, b in ((con, gw, 'axis0', 'axis0'), (gw, wan, 'eth0', 'eth0')):
+            cmd('ip', 'link', 'add', a, 'netns', left, 'type', 'veth', 'peer', 'name', b, 'netns', right)
+        for ns in (con, gw):
+            cmd('sysctl', '-qw', 'net.ipv4.conf.default.rp_filter=2', 'net.ipv4.conf.axis0.rp_filter=1',
+                'net.ipv4.conf.all.rp_filter=1', ns=ns)
+        for ns, dev, address in ((con, 'axis0', CONSUMER + '/32'), (gw, 'axis0', GATEWAY + '/32'),
+                                 (gw, 'eth0', UPLINK + '/24'), (wan, 'eth0', WAN + '/24')):
+            cmd('ip', 'addr', 'add', address, 'dev', dev, ns=ns)
+            cmd('ip', 'link', 'set', dev, 'up', ns=ns)
+        cmd('ip', 'route', 'add', 'default', 'via', WAN, ns=gw)
+        helpers = []
+        try:
+            for ns, own, remote in ((con, CONSUMER, GATEWAY), (gw, GATEWAY, CONSUMER)):
+                cmd('ip', 'route', 'add', remote + '/32', 'dev', 'axis0', 'src', own, ns=ns)
+                entries = sc_exit.normalized([dict(consumer=CONSUMER, gateway=GATEWAY, outer=UPLINK)], own)
+                state = work / (ns + '.json')
+                state.write_text(json.dumps(dict(entries=entries, own=own, mesh='axis0', deadline=time.monotonic()+60)))
+                log = work / (ns + '.log')
+                with log.open('w') as out:
+                    proc = sp.Popen(['ip', 'netns', 'exec', ns, *PYTHON, 'helper', state], stdout=out, stderr=out)
+                helpers.append((ns, proc, log))
+                stack.callback(stop, proc)
+                for _ in range(150):
+                    if proc.poll() is not None:
+                        raise RuntimeError(f'{ns} helper exited {proc.returncode}')
+                    if entries[0]['interface'] in {row['ifname'] for row in json.loads(cmd('ip', '-j', 'link', ns=ns))}:
+                        break
+                    time.sleep(.02)
+                cmd(*PYTHON, 'install', state, ns=ns)
+            for proto in ('tcp', 'udp'):
+                round_trip(con, wan, WAN, UPLINK, work, proto)
+        except BaseException:
+            for ns, proc, log in helpers:
+                print(f'{ns} helper status={proc.poll()}\n{log.read_text()}', file=sys.stderr)
+                print(cmd('ip', '-s', 'link', ns=ns), cmd('ip', 'rule', ns=ns), file=sys.stderr)
+                print(cmd('nft', 'list', 'ruleset', ns=ns), file=sys.stderr)
+            raise
+    print('EXIT NETWORK PASSED', flush=True)
+
+
+def mesh_acceptance(work, run, web, csrf, ids, probe, admin_action, grant, client, processes, start_client, agent):
+    """Run with the packaged clients enrolled by the subnet integration fixture."""
+    from test_subnet_network import until
+
+    destination = '198.51.100.42'
+    # The receiver sits directly on the exit uplink, before its simulated ISP's NAT.
+    run('ip', 'addr', 'add', destination + '/32', 'dev', 'lo', ns='nat1')
+    run('nft', '-f', '-', ns='nat1',
+        data=f'add rule ip edge input iifname "lan0" ip daddr {destination} meta l4proto {{ tcp, udp }} accept\n')
+    payloads = []
+    settings = ('net.ipv4.ip_forward', 'net.ipv4.conf.all.rp_filter')
+    baseline = {n: run('sysctl', '-n', *settings, ns=n) for n in ('mobile', 'home')}
+    pair = f"csrf={csrf}&device={ids['home']}&consumer={ids['mobile']}"
+    def action(path):
+        assert web(path, 'admin', '-o', '/dev/null', '-w', '%{http_code}', '-d', pair) == '303'
+
+    def active(node):
+        return any(r['ifname'].startswith('axex') for r in json.loads(run('ip', '-j', 'link', ns=node)))
+
+    def approved():
+        return all(active(node) for node in ('home', 'mobile')) and 'axis_exit' in run('nft', 'list', 'tables', ns='home')
+
+    def cleaned(node):
+        rules = json.loads(run('ip', '-j', '-N', 'rule', ns=node))
+        routes = json.loads(run('ip', '-j', '-N', 'route', 'show', 'table', 'all', ns=node))
+        exit_routes = any(str(r.get('table')).isdigit() and
+                          sc_exit.RULE_START <= int(r['table']) < sc_exit.RULE_END for r in routes)
+        return (not active(node) and not exit_routes and 'axis_exit' not in run('nft', 'list', 'tables', ns=node)
+                and not any(sc_exit.RULE_START - 2 <= r['priority'] < sc_exit.RULE_END and
+                            str(r.get('protocol')) == '186' for r in rules))
+
+    def traffic(lease):
+        for proto in ('tcp', 'udp'):
+            route = run('ip', 'route', 'get', destination, 'ipproto', proto, ns='mobile')
+            assert 'dev axex' in route, route
+            try:
+                observed = round_trip('mobile', 'nat1', destination, '10.8.1.2', work, proto)
+                payloads.append(dict(lease=lease, **observed))
+            except Exception:
+                for ns in ('home', 'mobile', 'nat1'):
+                    (work / f'{ns}-exit.txt').write_text(
+                        run('ip', '-s', 'link', ns=ns) + '\n' + run('ip', 'rule', ns=ns) + '\n' +
+                        run('ip', 'route', 'show', 'table', 'all', ns=ns) + '\n' + run('nft', 'list', 'ruleset', ns=ns))
+                raise
+
+    assert cleaned('home') and cleaned('mobile')
+    action('/exit-request')
+    assert 'action="/admin/exit-approve"' in web('/admin','admin')
+    action('/admin/exit-approve')
+    until(approved)
+    traffic('exit')
+    assert admin_action('approve') == '303' and grant() == '303'
+    until(probe)
+    traffic('subnet+exit')
+    print('Signed mixed lease: subnet HTTPS and exit TCP/UDP verified', flush=True)
+    action('/exit-revoke')
+    until(lambda: cleaned('home') and cleaned('mobile'))
+    until(probe)
+    # A foreign rule in the reserved range causes apply to fail. Its owner
+    # retains the rule, and the client must remove its own partial state.
+    priority = str(sc_exit.RULE_START + 9)
+    run('ip', 'rule', 'add', 'priority', priority, 'lookup', 'main', 'protocol', '99', ns='home')
+    action('/exit-request')
+    action('/admin/exit-approve')
+    assert processes['home'].wait(25) != 0
+    assert cleaned('home') and run('sysctl', '-n', *settings, ns='home') == baseline['home']
+    run('ip', 'rule', 'del', 'priority', priority, 'protocol', '99', ns='home')
+    processes['home'] = start_client('home')
+    until(approved)
+    traffic('reapproved')
+
+    run(sys.executable, '-B', client, 'down', '--state', work/'mobile', ns='mobile')
+    assert processes['mobile'].wait(15) == 0 and cleaned('mobile')
+    assert run('sysctl', '-n', *settings, ns='mobile') == baseline['mobile']
+    agent.terminate()
+    agent.wait(10)
+    until(lambda: cleaned('home'), timeout=75)
+    assert run('sysctl', '-n', *settings, ns='home') == baseline['home']
+    for node in ('home', 'web'):
+        run(sys.executable, '-B', client, 'down', '--state', work/node, ns=node)
+        assert processes[node].wait(15) == 0
+    (work / 'acceptance.json').write_text(json.dumps(
+        dict(result='passed', payloads=payloads, cleanup=['revoke','apply error','stop','lease expiry']),
+        indent=2) + '\n')
+    print('Exit withdrawal, failed apply, reapproval, stop and lease expiry verified', flush=True)
 
 
 if __name__ == '__main__':
-    main()
+    args = sys.argv[1:]
+    if not args:
+        lab()
+    elif args[0] == 'receive':
+        receive(args[1], args[2], args[3].encode(), Path(args[4]))
+    elif args[0] == 'send':
+        send(args[1], args[2], int(args[3]), args[4].encode())
+    elif args[0] == 'helper':
+        from sc_subnet_runtime import supervise
+        supervise(args[1])
+    elif args[0] == 'install':
+        install(args[1])
+    else:
+        raise SystemExit('unknown test mode')

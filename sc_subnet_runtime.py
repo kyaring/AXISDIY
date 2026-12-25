@@ -95,12 +95,12 @@ def install(entries, own, mesh):
             run('sysctl','-qw','net.ipv4.ip_forward=1')
 
 
-def firewall(entries, own, mesh, seconds):
+def firewall(entries, own, mesh, seconds, exits=()):
     """Rules in axis_direct, so no accept can bypass the existing terminal drop."""
     lines = []
-    if entries and seconds > 0:
+    if (entries or exits) and seconds > 0:
         lines += ['add set inet axis_direct sn_peers { type ipv4_addr . ipv4_addr; flags timeout; }', 'flush set inet axis_direct sn_peers']
-        pairs = sorted({(e['consumer'], e['gateway']) for e in entries})
+        pairs = sorted({(e['consumer'], e['gateway']) for e in (*entries, *exits)})
         for a,b in pairs:
             for src,dst in ((a,b),(b,a)):
                 lines.append(f'add element inet axis_direct sn_peers {{ {src} . {dst} timeout {seconds}s }}')
@@ -116,12 +116,14 @@ def firewall(entries, own, mesh, seconds):
             original_dir,reply_dir = ('oifname','iifname') if own == consumer else ('iifname','oifname')
             lines.append(f'add rule inet axis_direct {original_chain} {original_dir} "{name}" ip saddr {consumer} ip daddr @{s} {proto} dport {port} ct direction original counter accept')
             lines.append(f'add rule inet axis_direct {reply_chain} {reply_dir} "{name}" ip daddr {consumer} ip saddr @{s} {proto} sport {port} ct state established ct direction reply counter accept')
+    from sc_exit import filter_rules
+    lines.extend(filter_rules(exits, own, seconds))
     # IPIP addressed to our overlay identity must arrive over the authenticated mesh.
     if own:
         lines.append(f'add rule inet axis_direct input ip daddr {own} ip protocol 4 counter drop')
     for chain,direction in (('input','iifname'),('output','oifname'),('forward','iifname'),('forward','oifname')):
         lines.append(f'add rule inet axis_direct {chain} {direction} "axsn*" counter drop')
-    if any(own == e['gateway'] for e in entries):
+    if any(own == e['gateway'] for e in (*entries, *exits)):
         # Enabling forwarding must not enable unrelated LAN/underlay transit.
         lines.append('add rule inet axis_direct forward counter drop')
     return lines
@@ -178,14 +180,6 @@ def supervise(path):
         fcntl.ioctl(fd, 0x400454ca, struct.pack('16sH',name.encode(),0x0001|0x1000))
         pairs[name] = (fd, remote)
         fds[fd] = remote
-        # 新建的 TUN 默认是 DOWN，必须显式拉起；否则包只进队列，永远不流动。
-        # 子网条目由 install() 负责置 up，出口条目没有那道工序，只能在这里统一做。
-        sp.run(['ip', 'link', 'set', name, 'up'], capture_output=True, timeout=5)
-        # 严格反向路径校验会丢弃来自 overlay 的 IPIP 包。内核默认值因发行版而异
-        # （Debian 系 default.rp_filter 可为 2），必须在收包接口上关掉。
-        for key in (f'net.ipv4.conf.{name}.rp_filter', f'net.ipv4.conf.{mesh}.rp_filter',
-                    'net.ipv4.conf.all.rp_filter'):
-            sp.run(['sysctl', '-qw', key + '=0'], capture_output=True, timeout=5)
     incoming = {remote for fd,remote in pairs.values()}
     last_error = 0
     # The state file is only written after signature and monotonic lease validation.
