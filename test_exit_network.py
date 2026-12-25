@@ -216,6 +216,12 @@ def mesh_acceptance(work, run, web, csrf, ids, probe, admin_action, grant, clien
     def policy_applied():
         return db.execute('SELECT desired=applied FROM sc_policy').fetchone()[0]
 
+    def check_subnet():
+        until(policy_applied)
+        route = run('ip', 'route', 'get', '172.20.10.2', 'ipproto', 'tcp', ns='mobile')
+        assert 'dev axsn' in route, route
+        until(probe)
+
     def exit_links(node):
         return {r['ifname'] for r in json.loads(run('ip', '-j', 'link', ns=node)) if r['ifname'].startswith('axex')}
 
@@ -281,12 +287,12 @@ def mesh_acceptance(work, run, web, csrf, ids, probe, admin_action, grant, clien
     traffic('remaining-consumer')
 
     assert admin_action('approve') == '303' and grant() == '303'
-    until(probe)
+    check_subnet()
     traffic('subnet+exit')
     print('Signed mixed lease: subnet HTTPS and exit TCP/UDP verified', flush=True)
     action('/exit-revoke')
-    until(lambda: cleaned('home') and cleaned('mobile'))
-    until(probe)
+    check_subnet()
+    assert cleaned('home') and cleaned('mobile')
     # A foreign rule in the reserved range causes apply to fail. Its owner
     # retains the rule, and the client must remove its own partial state.
     priority = str(sc_exit.RULE_START + 9)
