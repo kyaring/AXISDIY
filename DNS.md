@@ -53,12 +53,39 @@
 
 ## 让系统真正使用它
 
-解析器起来后，系统默认仍然走原来的 `resolv.conf`。要让系统用它，需要把 `nameserver 127.0.0.53` 加到解析配置里。
+解析器起来后，系统默认仍走原来的 `resolv.conf`。要接进去，按宿主的解析配置管理方式选做法。
 
-这一步**没有自动执行**，因为会改动主机级配置，而 `resolv.conf` 常由 NetworkManager 或 systemd-resolved 托管，直接改写可能被覆盖或在重启后失效。
+### 普通机器（dhcpcd 托管，例如 OCI Debian）
 
-手工验证方式：
+`resolv.conf` 由 dhcpcd 生成时，标准做法是写 `/etc/resolv.conf.head`——dhcpcd 会把它合并到文件开头，**DHCP 续约也不会冲掉**：
 
 ```sh
-dig @127.0.0.53 wjy-c.axis +short
+printf 'nameserver 127.0.0.53\n' > /etc/resolv.conf.head
+dhcpcd -x eth0; dhcpcd eth0     # 触发重建
 ```
+
+实测结果：`getent hosts wjy-c.axis` → `10.78.0.1`，外部域名解析不受影响。
+
+### 其它宿主
+
+| 宿主怎么管 `resolv.conf` | 做法 |
+|---|---|
+| systemd-resolved | 配 `resolved.conf` 的 `DNS=`，或加 per-link `resolvectl dns` |
+| NetworkManager | `nmcli con mod <conn> ipv4.dns 127.0.0.53` |
+| 静态文件（无人托管） | 直接编辑 `resolv.conf` |
+| 被容器/编排接管 | 由编排层下发 DNS |
+
+**注意**：宿主已有 DNS 服务占着 `*:53` 时（如 dnsfake、dnsmasq），解析器会退避到 5353，此时 `resolv.conf` 里要写 `127.0.0.53` 并不能指定端口（DNS 协议不支持端口），实际会落到那个已有服务上。这种情况需要让现有 DNS 服务转发 `.axis` 后缀，或让客户端改用独立 netns。
+
+## 验证
+
+```sh
+getent hosts wjy-c.axis          # 系统路径
+dig @127.0.0.53 wjy-c.axis +short  # 直连解析器
+```
+
+## 一个编码陷阱（已修）
+
+应答报文里的资源记录必须写全四个字段：`TYPE CLASS TTL RDLENGTH`。早期实现漏了 `CLASS`，导致字段整体错位两个字节——DNS 层看起来「有 1 条应答」，但 glibc 判定为无数据，`getaddrinfo` 报 `EAI_NODATA`。
+
+排查这类问题的要点：**别只看「有没有应答」，要逐字段解包校验**。测试 `test_answer_round_trip` 现在会断言每个字段和总长度。
