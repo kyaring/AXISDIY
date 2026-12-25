@@ -4,6 +4,10 @@ import hashlib
 from html import escape
 
 
+ROUTE_CHANGE_NOTICE = ('<p>增减出口配对或子网授权时，客户端会重建隧道（TUN）和路由。'
+                       '重建期间，流量可能短暂通过本机原有的网络连接直接发出。</p>')
+
+
 CSS = """
 .auth form{grid-template-columns:minmax(0,1fr)}.auth input{width:100%;min-width:0}.compact{table-layout:fixed}.compact th:first-child{width:35%}
 @media(max-width:600px){.scroll table.wide{min-width:540px}.scroll{border-radius:8px}.wide th,.wide td{word-break:normal!important;overflow-wrap:normal!important}}
@@ -173,5 +177,6 @@ def subnets(db, owner, form, administrator=False):
         grants = ', '.join(f"#{g[0]} {g[1]}/{g[2]}" for g in db.execute(
             'SELECT consumer,proto,port FROM sc_subnet_consumers WHERE prefix=?',(r['prefix'],)))
         rows.append((net, str(r['device']), escape(r['owner']), '已批准' if r['approved'] else '待批准', escape(grants), action))
-    return section('IPv4 子网', '<p>由出口设备声明，管理员批准后由同属主授权消费者。变更生效以端侧确认为准。</p>' +
+    notice = '' if administrator else ROUTE_CHANGE_NOTICE
+    return section('IPv4 子网', '<p>由出口设备声明，管理员批准后由同属主授权消费者。变更生效以端侧确认为准。</p>' + notice +
                    table(['网段','出口设备','属主','审批','消费者服务授权','操作'],rows,'暂无子网声明'))

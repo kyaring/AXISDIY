@@ -7,12 +7,13 @@
 | 项 | 值 |
 |---|---|
 | 线上版本 | 上次交接记录为 `611c6dd`（已被审核打回）。本次未核对线上进程。 |
-| 待合并分支 | `deva/review-fixes`，出口运行时代码 `b1111d5`，多配对验收提交 `0734da1` |
+| 本地合并 | `deva/review-fixes` 的审核版本 `dbba853` 已合入 `main`，合并提交为 `96e1423` |
+| 验收版本 | 出口运行时代码 `b1111d5`，多配对验收提交 `0734da1` |
 | 工作树 | `/opt/dev/worktrees/deva/review-fixes` |
 | 正式仓库 | `/home/orca/projects/axis-console`，分支 `main` |
 | 本次验收 | veth 快速验收、加密 mesh 多配对验收、95 项单测。上一轮另通过 Web 和 REST API 专项。 |
 
-复审提出的多使用方和多出口场景已在端侧确认租约后通过本地载荷验收。分支待合并。
+复审通过，报告位于 `/opt/dev/worktrees/deva/review-fixes/AUDIT-RESULT.md`。本地控制台已在「我的设备」的子网授权区和管理中心的出口配对区提示切换期间可能使用本机原有上行。
 
 ## 二、审核打回的 6 条，现在的处理情况
 
@@ -85,10 +86,14 @@ sc_subnet_runtime.py  TUN + IPIP helper（子网与出口共用）
 - 部署走 `/opt/axis-release-<commit>` 目录下的 `switch` 脚本，先 `prepare` 再 `install`
 - **部署后必须单独确认回切定时器已停**——这个环节已经出过三次纰漏，其中一次距触发只剩 9 分钟
 
-## 七、未完成/未验证的项（不限于本次）
+## 七、生产发布前的两项待办
 
-- 出口节点未在真实公网验证吞吐
-- Windows / macOS / 移动端**无发行包**，aarch64 无实机验收
+- 在不同主机之间实测出口节点的公网吞吐。
+- 提供 Windows、macOS 和移动端的客户端发行包。
+
+## 八、其他未完成或未验证的事项
+
+- aarch64 缺少实机验收
 - `sc_exit_nodes.requested` 是死字段，pending 申请无过期
 - Webhook 允许私网地址，存在 SSRF 面
 - 流量累计在「计数回退后恢复」时可能虚高

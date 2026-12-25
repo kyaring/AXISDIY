@@ -449,6 +449,7 @@ class Console(Handler):
                     exit_rows.append((f'#{gateway}', f'#{consumer}', '已批准' if approved else '待批准', actions))
                 body += view.section('出口节点（全流量）',
                     '<p>经指定的出口设备转发全部 TCP/UDP 流量，出口侧做源地址转换。需要设备运行在独立网络命名空间，且本机有可用的默认路由。</p>'
+                    + view.ROUTE_CHANGE_NOTICE
                     + self.form(s, 'exit-request',
                         '<label>出口设备 ID<input required name="device" type="number" min="1"></label>'
                         '<label>使用该出口的设备 ID<input required name="consumer" type="number" min="1"></label>',
