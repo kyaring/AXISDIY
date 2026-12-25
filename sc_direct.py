@@ -1,6 +1,7 @@
 """Experimental direct-only Mesh adapter; S coordinates, C enforces timed ACL."""
 import base64
 import ctypes
+from contextlib import ExitStack
 import hashlib
 import ipaddress
 import json
@@ -156,7 +157,7 @@ def relay_policy(path, rules, deadline):
     write(path,(str(int(deadline*1000))+'\n'+''.join(f'{a} {b}\n' for a,b in pairs)).encode())
 
 
-def acl(rules, seconds, subnets=(), own=None, mesh=None, existing=(), dedicated=False):
+def acl(rules, seconds, subnets=(), own=None, mesh=None, existing=(), dedicated=False, exits=()):
     # Kernel timeouts survive a stalled sync process. No conntrack bypass of lease.
     seconds = max(0, min(TTL, int(seconds)))
     lines = ['add table inet axis_direct', 'flush table inet axis_direct',
@@ -187,8 +188,11 @@ def acl(rules, seconds, subnets=(), own=None, mesh=None, existing=(), dedicated=
         for chain, direction in (('input','iifname'), ('output','oifname')):
             lines.append(f'add rule inet axis_direct {chain} {direction} "{iface}" ip saddr . ip daddr @echo_pairs icmp type {{ echo-request, echo-reply }} counter accept')
     from sc_subnet_runtime import firewall
-    if subnets or dedicated:
-        lines.extend(firewall(subnets, own, mesh, seconds))
+    if subnets or dedicated or exits:
+        lines.extend(firewall(subnets, own, mesh, seconds, exits))
+    if exits:
+        import sc_exit
+        lines.extend(sc_exit.firewall(exits, own, mesh, seconds))
     if own and not mesh:
         import re
         if any(not re.fullmatch(r'axis[0-9]+', name) for name in existing):
@@ -260,7 +264,6 @@ class Mesh:
 class Client(Mesh):
     def __init__(self, root, axis, address, fingerprint, registered_card=None):
         super().__init__(root,axis)
-        from sc_subnet_runtime import cleanup
         try:
             self.host_network = os.path.samefile("/proc/self/ns/net", "/proc/1/ns/net")
         except PermissionError:
@@ -278,8 +281,6 @@ class Client(Mesh):
                                              or Path("/proc/self/uid_map").read_text().split() == ["0","0","4294967295"])
                     finally:
                         os.close(owner)
-        if not self.host_network:
-            cleanup()
         self.probe_file = None
         self.probe_set = None
         self.cached_roster = None
@@ -296,6 +297,7 @@ class Client(Mesh):
             self.subnet_sysctls = json.loads(snapshot.read_text())
             if set(self.subnet_sysctls) != set(settings) or any(v not in ('0','1','2') for v in self.subnet_sysctls.values()):
                 raise ValueError('invalid saved namespace settings')
+            self.clear_routes()
         self.protected = []
         self.fingerprint = fingerprint
         own = str(ipaddress.IPv4Interface(address).ip)
@@ -353,6 +355,19 @@ class Client(Mesh):
         self.deadline = 0
         acl([],0,own=self.own,existing=self.existing,dedicated=not self.host_network)
 
+    def clear_routes(self):
+        if self.host_network:
+            return
+        from sc_subnet_runtime import cleanup
+        import sc_exit
+        # Restore forwarding even if removing an interface, rule or nft table fails.
+        settings = [f'{key}={self.subnet_sysctls[key]}' for key in ('net.ipv4.ip_forward', 'net.ipv4.conf.all.rp_filter')]
+        with ExitStack() as restore:
+            restore.callback(sp.run, ['sysctl', '-qw', *settings], check=True, timeout=5)
+            restore.callback(sc_exit.teardown_rules)
+            restore.callback(sc_exit.cleanup)
+            cleanup()
+
     def stop(self):
         try:
             acl([],0,own=self.own,mesh=mesh_interface(self.own),existing=self.existing,dedicated=not self.host_network)
@@ -367,11 +382,7 @@ class Client(Mesh):
                         proc.kill()
                         proc.wait()
                 self.subnet_proc = None
-                from sc_subnet_runtime import cleanup
-                if not self.host_network:
-                    cleanup()
-                for k,v in getattr(self,'subnet_sysctls',{}).items():
-                    sp.run(['sysctl','-qw',k+'='+v],check=True,timeout=5)
+                self.clear_routes()
                 self.subnet_state = None
                 if getattr(self, 'dns', None) is not None:
                     self.dns.stop()
@@ -453,7 +464,7 @@ class Client(Mesh):
                 raise ValueError('missing authenticated roster')
             cfg['members'] = self.cached_roster[1]
             peers = {addr for rule in cfg['rules'] for addr in rule[:2]}
-            for subnet in cfg.get('subnets', []):
+            for subnet in (*cfg.get('subnets', []), *cfg.get('exit', [])):
                 peers.update((subnet['consumer'],subnet['gateway']))
             peers.discard(self.own)
             if self.probe_set != peers:
@@ -484,30 +495,37 @@ class Client(Mesh):
             else:
                 raise OSError('direct interface unavailable')
         from sc_subnet_runtime import normalized, install
-        entries = normalized(cfg.get('subnets', []), self.own, self.protected)
-        if entries and self.host_network:
+        subnets = normalized(cfg.get('subnets', []), self.own, self.protected)
+        if subnets and self.host_network:
             raise ValueError("subnet routing requires a dedicated network namespace")
         import sc_exit
         exit_entries = sc_exit.normalized(cfg.get('exit', []), self.own, self.protected)
         if exit_entries and self.host_network:
             raise ValueError("exit node requires a dedicated network namespace")
         # 两类条目共用同一个 helper：都是 TUN + IPIP，差别只在接受判据
-        entries = entries + exit_entries
+        entries = subnets + exit_entries
         mesh = mesh_interface(self.own)
         if not mesh:
             raise OSError('direct interface unavailable')
         import sys
-        from sc_subnet_runtime import cleanup
         helper_state = self.root/'subnet-lease.json'
         write(helper_state,json.dumps(dict(entries=entries,own=self.own,mesh=mesh,deadline=self.deadline)).encode())
-        if self.subnet_state != entries or (entries and (not self.subnet_proc or self.subnet_proc.poll() is not None)):
+        bypass = ()
+        ports = ()
+        if any(self.own == e['consumer'] for e in exit_entries):
+            protected = set(self.protected).union(cfg.get('hub_ipv4', ()))
+            if os.environ.get('AXIS_PEER_TCP_AUTO') == '1':
+                protected.update(outer for _, outer, _, expires in cfg.get('tcp_candidates', ()) if expires > now)
+            bypass = tuple(sorted(protected))
+            ports = tuple(sc_exit.mesh_udp_ports(self.proc.pid))
+        route_state = (entries, bypass, ports)
+        if self.subnet_state != route_state or (entries and (not self.subnet_proc or self.subnet_proc.poll() is not None)):
             acl([],0,own=self.own,mesh=mesh,dedicated=not self.host_network)
             if self.subnet_proc and self.subnet_proc.poll() is None:
                 self.subnet_proc.terminate()
                 self.subnet_proc.wait(5)
             self.subnet_proc = None
-            if not self.host_network:
-                cleanup()
+            self.clear_routes()
             if entries:
                 with (self.root/'subnet.log').open('ab',buffering=0) as log:
                     self.subnet_proc = sp.Popen([sys.executable,'-c',
@@ -523,30 +541,12 @@ class Client(Mesh):
                     time.sleep(.02)
                 else:
                     raise OSError('subnet TUN unavailable')
-                from sc_subnet_runtime import install as install_subnets
-                install_subnets([e for e in entries if e.get('kind') != 'exit'], self.own, mesh)
-                sc_exit.install([e for e in entries if e.get('kind') == 'exit'], self.own, mesh)
-            if not entries:
-                for k,v in self.subnet_sysctls.items():
-                    sp.run(['sysctl','-qw',k+'='+v],check=True,timeout=5)
-            self.subnet_state = entries
+                install(subnets, self.own, mesh)
+                sc_exit.install(exit_entries, self.own, mesh, bypass, ports)
+            self.subnet_state = route_state
         self.update_dns(cfg.get('names') or {})
-        exit_rows = [e for e in entries if e.get('kind') == 'exit']
-        ns = max(0, min(remaining, cfg['expires'] - time.time()))
-        if exit_rows:
-            from sc_subnet_runtime import firewall as base_firewall
-            # 冲刷失败必须抛出：静默忽略会让已撤销的授权继续放行
-            base_firewall([], self.own, mesh, ns)
-            nft = '\n'.join(sc_exit.firewall(exit_rows, self.own, mesh, ns))
-            if nft.strip():
-                sp.run(['nft', '-f', '-'], input=nft + '\n', text=True, check=True, timeout=5)
-        else:
-            # 拆除 NAT 的同时必须清掉路由规则与残留接口，否则下一次 install
-            # 会因 "rule range already in use" 永久失败
-            sc_exit.teardown_rules()
-            if not self.host_network:
-                sc_exit.cleanup()
-        acl(cfg['rules'],min(remaining, cfg['expires']-time.time()), entries, self.own, mesh,dedicated=not self.host_network)
+        acl(cfg['rules'], min(remaining, cfg['expires'] - time.time()), subnets, self.own, mesh,
+            dedicated=not self.host_network, exits=exit_entries)
 
 
 def worker(root, network_state, axis, endpoint):
@@ -559,9 +559,9 @@ def worker(root, network_state, axis, endpoint):
     wide = cap.returncode == 0 and cap.stdout.strip() == b'100'
     import socket
     host = endpoint.rsplit(':',1)[0] if endpoint.count(':') == 1 else endpoint.strip('[]')
+    hub_ipv4 = sorted({r[4][0] for r in socket.getaddrinfo(host, None, socket.AF_UNSPEC) if r[0] == socket.AF_INET})
     with store.transaction() as db:
-        db.executemany('INSERT OR IGNORE INTO sc_subnet_protected VALUES(?)',
-                       [(r[4][0]+'/32',) for r in socket.getaddrinfo(host,None,socket.AF_UNSPEC) if r[0] == socket.AF_INET])
+        db.executemany('INSERT OR IGNORE INTO sc_subnet_protected VALUES(?)', [(addr + '/32',) for addr in hub_ipv4])
     with (network_state/'agent.lock').open('a') as lock:
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         keypath = network_state/'lease.key'
@@ -681,6 +681,8 @@ def worker(root, network_state, axis, endpoint):
                                 cfg['policy_version'] = desired
                                 cfg['subnets'] = [] if retired else [e for e in subnet_entries if own in (e['consumer'], e['gateway'])]
                                 cfg['exit'] = [] if retired else [e for e in exit_entries if own in (e['consumer'], e['gateway'])]
+                                if cfg['exit']:
+                                    cfg['hub_ipv4'] = hub_ipv4
                                 cfg['names'] = {} if retired else name_tables.get(r['owner'], {})
                                 cfg['signature'] = base64.b64encode(key.sign(message('direct-lease',cfg))).decode()
                                 db.execute('INSERT INTO sc_configs VALUES(?,1,?) ON CONFLICT(device) DO UPDATE SET config=excluded.config,version=sc_configs.version+1',(r['id'],json.dumps(cfg)))

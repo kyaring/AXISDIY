@@ -95,12 +95,12 @@ def install(entries, own, mesh):
             run('sysctl','-qw','net.ipv4.ip_forward=1')
 
 
-def firewall(entries, own, mesh, seconds):
+def firewall(entries, own, mesh, seconds, exits=()):
     """Rules in axis_direct, so no accept can bypass the existing terminal drop."""
     lines = []
-    if entries and seconds > 0:
+    if (entries or exits) and seconds > 0:
         lines += ['add set inet axis_direct sn_peers { type ipv4_addr . ipv4_addr; flags timeout; }', 'flush set inet axis_direct sn_peers']
-        pairs = sorted({(e['consumer'], e['gateway']) for e in entries})
+        pairs = sorted({(e['consumer'], e['gateway']) for e in (*entries, *exits)})
         for a,b in pairs:
             for src,dst in ((a,b),(b,a)):
                 lines.append(f'add element inet axis_direct sn_peers {{ {src} . {dst} timeout {seconds}s }}')
@@ -116,12 +116,14 @@ def firewall(entries, own, mesh, seconds):
             original_dir,reply_dir = ('oifname','iifname') if own == consumer else ('iifname','oifname')
             lines.append(f'add rule inet axis_direct {original_chain} {original_dir} "{name}" ip saddr {consumer} ip daddr @{s} {proto} dport {port} ct direction original counter accept')
             lines.append(f'add rule inet axis_direct {reply_chain} {reply_dir} "{name}" ip daddr {consumer} ip saddr @{s} {proto} sport {port} ct state established ct direction reply counter accept')
+    from sc_exit import filter_rules
+    lines.extend(filter_rules(exits, own, seconds))
     # IPIP addressed to our overlay identity must arrive over the authenticated mesh.
     if own:
         lines.append(f'add rule inet axis_direct input ip daddr {own} ip protocol 4 counter drop')
     for chain,direction in (('input','iifname'),('output','oifname'),('forward','iifname'),('forward','oifname')):
         lines.append(f'add rule inet axis_direct {chain} {direction} "axsn*" counter drop')
-    if any(own == e['gateway'] for e in entries):
+    if any(own == e['gateway'] for e in (*entries, *exits)):
         # Enabling forwarding must not enable unrelated LAN/underlay transit.
         lines.append('add rule inet axis_direct forward counter drop')
     return lines

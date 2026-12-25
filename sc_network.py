@@ -38,6 +38,11 @@ def change(db, fields, grant):
              'DELETE FROM sc_grants WHERE src=? AND dst=? AND proto=? AND port=?')
     if db.execute(query,(src,dst,proto,port)).rowcount:
         db.execute('UPDATE sc_policy SET desired=desired+1')
+        # 授权变更同样要落事件，且与写入同一事务
+        import sc_api
+        sc_api.emit(db, owners[0], 'grant.changed',
+                    {'src': src, 'dst': dst, 'proto': proto, 'port': port,
+                     'granted': bool(grant)})
 
 
 def firewall(rules):

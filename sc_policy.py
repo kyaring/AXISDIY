@@ -121,6 +121,13 @@ def load(db, owner):
 
 def store(db, owner, doc):
     clean = validate(doc)
+    # 保存时就按当前设备试算一次展开量：超限必须在保存阶段拒绝，
+    # 而不是等后台为所有账户编译租约时才发现。
+    live = {r[0] for r in db.execute(
+        'SELECT id FROM sc_devices WHERE owner=? AND legacy_role IS NULL AND revoked=0 '
+        'AND id NOT IN (SELECT device FROM sc_retired)', (owner,))}
+    if clean.get('rules'):
+        expand(clean, live)
     text = json.dumps(clean, sort_keys=True)
     row = db.execute('SELECT document FROM sc_policy_doc WHERE owner=?', (owner,)).fetchone()
     if row is None:
@@ -184,9 +191,15 @@ def effective(db, devices):
             compiled.add(entry)
     for owner, ids in by_owner.items():
         doc = load(db, owner)
-        if doc.get('rules'):
+        if not doc.get('rules'):
+            continue
+        try:
             # 只在本账户内展开：`*` 绝不能跨账户
             compiled |= expand(doc, ids, devices)
+        except ValueError:
+            # 单个账户的策略超限不能拖垮其它账户的续租；该账户本轮按无策略处理，
+            # 由修正后的保存恢复。
+            continue
     return compiled
 
 

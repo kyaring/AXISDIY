@@ -20,6 +20,7 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from sc_identity import message
 import sc_devices
+from sc_exit import PairingLimitError
 from sc_network import schema, change
 from control import Registry
 from management import Handler, digest
@@ -261,6 +262,10 @@ class Accounts(Registry):
         device = self.register(db, row['owner'], name, fingerprint)
         db.execute('INSERT OR REPLACE INTO sc_wan_clients VALUES(?,?)',(device['id'],wide))
         db.execute('UPDATE sc_tokens SET consumed=? WHERE id=?', (now, row['id']))
+        # 事件必须与业务变更同事务入队，否则会出现「设备已入网但没有事件」
+        import sc_api
+        sc_api.emit(db, row['owner'], 'device.enrolled',
+                    {'id': device['id'], 'name': name})
         return device
 
 
@@ -434,12 +439,14 @@ class Console(Handler):
                         '<label>端口<input required name="ports" placeholder="tcp:443"></label>',
                         '添加规则')
                     + view.table(['源','目标','端口','操作'], rule_rows, '暂无策略规则'))
-                import sc_exit as _exit
-                exit_rows = [(f"#{r[0]}", f"#{r[1]}", '已批准' if r[2] else '待批准',
-                              view.confirmation('撤销', self.form(s,'exit-revoke',
-                                  f'<input type="hidden" name="device" value="{r[0]}"><input type="hidden" name="consumer" value="{r[1]}">',
-                                  '确认撤销')))
-                             for r in db.execute('SELECT device,consumer,approved FROM sc_exit_nodes ORDER BY device')]
+                exit_rows = []
+                for gateway, consumer, approved in db.execute(
+                        'SELECT device,consumer,approved FROM sc_exit_nodes ORDER BY device,consumer'):
+                    fields = (f'<input type="hidden" name="device" value="{gateway}">'
+                              f'<input type="hidden" name="consumer" value="{consumer}">')
+                    actions = '' if approved else self.form(s, 'admin/exit-approve', fields, '批准')
+                    actions += view.confirmation('撤销', self.form(s, 'exit-revoke', fields, '确认撤销'))
+                    exit_rows.append((f'#{gateway}', f'#{consumer}', '已批准' if approved else '待批准', actions))
                 body += view.section('出口节点（全流量）',
                     '<p>经指定的出口设备转发全部 TCP/UDP 流量，出口侧做源地址转换。需要设备运行在独立网络命名空间，且本机有可用的默认路由。</p>'
                     + self.form(s, 'exit-request',
@@ -554,6 +561,8 @@ class Console(Handler):
                 session['admin'] = account['role'] == 'admin'
                 return self.page(303, '', headers + [('Location', '/admin' if account['role']=='admin' else '/devices')])
             revoked = []
+            deliver = None
+            redirect = '/admin' if self.path.startswith('/admin/') else '/devices'
             s = self.current()
             if not s or not hmac.compare_digest(fields.get('csrf','').encode(), s['csrf'].encode()):
                 raise PermissionError
@@ -642,7 +651,7 @@ class Console(Handler):
                         scopes = scopes if isinstance(scopes, list) else [scopes]
                         created = sc_api.issue(db, owner, fields.get('name'), scopes,
                                                int(fields.get('days', 90)), grantor={'admin'})
-                        self.server.new_token = created
+                        deliver = ('API 令牌', created)
                         sc_devices.audit(db, owner, '创建 API 令牌', fields.get('name', ''))
                     elif self.path == '/api-token-revoke':
                         sc_api.revoke(db, owner, int(fields['id']))
@@ -651,7 +660,7 @@ class Console(Handler):
                         events = fields.get('event') or list(sc_api.EVENTS)
                         events = events if isinstance(events, list) else [events]
                         secret = sc_api.add_hook(db, owner, fields.get('url'), events)
-                        self.server.new_hook_secret = secret
+                        deliver = ('Webhook 签名密钥', secret)
                         sc_devices.audit(db, owner, '添加 Webhook', fields.get('url', ''))
                     else:
                         hook = int(fields['id'])
@@ -700,17 +709,20 @@ class Console(Handler):
                             sc_devices.audit(db, owner, '删除策略规则', f"{wanted['src']} -> {wanted['dst']}")
                 elif self.path in ('/exit-request', '/admin/exit-approve', '/exit-revoke'):
                     import sc_exit
+                    is_admin = db.execute('SELECT role FROM sc_accounts WHERE owner=?', (owner,)).fetchone()[0] == 'admin'
+                    if is_admin:
+                        redirect = '/admin'
+                    gateway = int(fields['device'])
                     if self.path == '/exit-request':
-                        sc_exit.request(db, int(fields['device']), int(fields['consumer']))
+                        sc_exit.request(db, gateway, int(fields['consumer']), owner=None if is_admin else owner)
                     elif self.path == '/admin/exit-approve':
-                        if db.execute('SELECT role FROM sc_accounts WHERE owner=?', (owner,)).fetchone()[0] != 'admin':
+                        if not is_admin:
                             raise PermissionError
-                        sc_exit.approve(db, int(fields['device']), int(fields['consumer']))
-                        sc_devices.audit(db, owner, '批准出口节点', f"{fields['device']}->{fields['consumer']}")
+                        sc_exit.approve(db, gateway, int(fields['consumer']))
+                        sc_devices.audit(db, owner, '批准出口节点', f"{gateway}->{fields['consumer']}")
                     else:
-                        # 必须带归属：否则任何登录用户都能删别人的出口配对
-                        sc_exit.revoke(db, int(fields['device']), int(fields.get('consumer', 0)) or None,
-                                       owner=owner)
+                        sc_exit.revoke(db, gateway, int(fields.get('consumer', 0)) or None,
+                                       owner=None if is_admin else owner)
                         sc_devices.audit(db, owner, '撤销出口节点', fields.get('device', ''))
                 elif self.path == '/tokens':
                     token = secrets.token_urlsafe(32)
@@ -730,9 +742,18 @@ class Console(Handler):
                     '<button data-copy="command">复制启动命令</button>')+'<output role="status"></output><a href="/devices">返回设备列表</a>')
             for name in revoked:
                 self.server.drop_sessions(name)
+            if deliver is not None:
+                # 凭据只在本次响应出现一次；跳转会让创建者永远拿不到它
+                label, secret_value = deliver
+                body = ('<h1>%s 已创建</h1>'
+                        '<p>这是唯一一次显示，请立即抄走。关闭本页后无法找回。</p>'
+                        '<pre id="secret">%s</pre>'
+                        '<button data-copy="secret">复制</button>'
+                        '<a href="/admin">返回管理中心</a>' % (escape(label), escape(secret_value)))
+                return self.page(200, body)
             s['feedback'] = {'/admin/subnet-approve':'子网已批准，等待端侧确认','/admin/subnet-revoke':'子网已撤销，等待端侧确认或租约到期','/subnet-grant':'子网授权已提交','/subnet-revoke':'子网授权已撤销','/withdraw':'token 已撤回','/admin/grant':'已提交授权','/admin/revoke':'已撤销授权','/admin/retire':'已提交设备撤销','/device-rename':'设备名称已更新','/device-retire':'设备已移除，相关授权同步撤销','/admin/capacity':'档位已更新','/admin/disable':'账户已禁用','/admin/enable':'账户已启用','/admin/role':'角色已更新','/admin/password':'密码已重置','/api-token':'API 令牌已创建','/api-token-revoke':'API 令牌已吊销','/webhook':'Webhook 已添加','/webhook-delete':'Webhook 已删除','/policy-tag':'标签已保存','/policy-tag-delete':'标签已删除','/policy-rule':'策略规则已添加','/policy-rule-delete':'策略规则已删除','/exit-request':'出口节点申请已提交','/admin/exit-approve':'出口节点已批准','/exit-revoke':'出口节点已撤销'}[self.path]
-            self.page(303, '', [('Location','/admin' if self.path.startswith('/admin/') else '/devices')])
-        except CapacityError as error:
+            self.page(303, '', [('Location', redirect)])
+        except (CapacityError, PairingLimitError) as error:
             self.json_page(409, {'error':str(error)})
         except PermissionError:
             self.page(403, '权限不足或凭据失效')

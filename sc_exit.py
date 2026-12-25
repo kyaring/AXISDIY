@@ -15,11 +15,17 @@ owning 17840-17940 must not overlap it.
 import hashlib
 import ipaddress as ip
 import json
+import os
+from pathlib import Path
 import subprocess as sp
 
 MAX_PAIRINGS = 4
 RULE_START = 17960
 RULE_END = 18020
+
+
+class PairingLimitError(ValueError):
+    pass
 
 
 def run(*args):
@@ -36,8 +42,16 @@ def rules():
 
 def cleanup():
     for row in rules():
-        if RULE_START <= row.get('priority', 0) < RULE_END and str(row.get('protocol')) == '186':
-            run('ip', 'rule', 'del', 'priority', row['priority'])
+        priority = row.get('priority', 0)
+        # Earlier clients installed up to two main-table /32 exceptions below the range.
+        legacy = (RULE_START - 2 <= priority < RULE_START and
+                  str(row.get('table')) in ('254', 'main') and row.get('dst'))
+        if str(row.get('protocol')) != '186':
+            continue
+        if legacy:
+            run('ip', 'rule', 'del', 'priority', priority, 'to', row['dst'], 'lookup', 'main', 'protocol', '186')
+        elif RULE_START <= priority < RULE_END:
+            run('ip', 'rule', 'del', 'priority', priority, 'protocol', '186')
     for link in links():
         if link['ifname'].startswith('axex'):
             result = sp.run(['ip', 'link', 'del', link['ifname']], capture_output=True, text=True, timeout=5)
@@ -66,6 +80,8 @@ def normalized(entries, own, protected=()):
         seen.add(key)
         entry['interface'] = 'axex' + hashlib.sha256(' '.join(key).encode()).hexdigest()[:10]
         entry['kind'] = 'exit'
+        if entry.get('outer'):
+            entry['outer'] = str(ip.IPv4Address(entry['outer']))
         out.append(entry)
     if len(out) > MAX_PAIRINGS:
         raise ValueError('too many exit node pairings')
@@ -77,37 +93,74 @@ def _default_routes():
             if r.get('dst') == 'default']
 
 
-def install(entries, own, mesh):
-    """Apply routes and policy rules. Only the consumer gets a default route."""
+def mesh_udp_ports(pid):
+    """The pinned Mesh opens its wildcard UDP transport once, before joining peers."""
+    proc = Path('/proc') / str(pid)
+    sockets = set()
+    for fd in (proc / 'fd').iterdir():
+        try:
+            sockets.add(os.readlink(fd))
+        except FileNotFoundError:
+            continue  # The process closed a transient fd during enumeration.
+    ports = []
+    for line in (proc / 'net/udp').read_text().splitlines()[1:]:
+        fields = line.split()
+        address, port = fields[1].split(':')
+        if address == '00000000' and f'socket:[{fields[9]}]' in sockets:
+            ports.append(int(port, 16))
+    return sorted(set(ports))
+
+
+def install(entries, own, mesh, protected=(), udp_ports=()):
+    """Keep local TCP/UDP, mesh transport and forwarded replies on distinct paths."""
+    if not entries:
+        return
     if any(RULE_START <= row.get('priority', 0) < RULE_END for row in rules()):
         raise ValueError('exit policy rule range already in use')
-    names = {x['ifname'] for x in links()}
-    mesh_mtu = next((x['mtu'] for x in links() if x['ifname'] == mesh), 1280)
-    for idx, entry in enumerate(sorted(entries, key=lambda e: e['interface'])):
+    devices = {link['ifname']: link for link in links()}
+    ordered = sorted(entries, key=lambda e: e['interface'])
+    consumers = [e for e in ordered if own == e['consumer']]
+    if any(own == e['gateway'] for e in ordered):
+        uplink = _underlay_device()
+        run('sysctl', '-qw', 'net.ipv4.ip_forward=1')
+    for i, entry in enumerate(ordered):
         name = entry['interface']
-        if name not in names:
+        if name not in devices:
             raise OSError('exit helper interface unavailable')
-        remote = entry['gateway'] if own == entry['consumer'] else entry['consumer']
-        run('ip', 'link', 'set', name, 'mtu', max(576, mesh_mtu - 20), 'up')
+        run('ip', 'link', 'set', name, 'mtu', max(576, devices[mesh]['mtu'] - 20), 'up')
         run('sysctl', '-qw', f'net.ipv4.conf.{name}.rp_filter=0')
-        table = RULE_START + idx
-        if own == entry['consumer']:
-            # 默认路由只在 TCP/UDP 上生效：否则封装自身也会被吸进 TUN 形成回环。
-            # 不指定 src：地址由 AXIS 接口决定，绑定一个尚未配置的 overlay 地址会直接报错
-            run('ip', 'route', 'replace', 'table', table, 'default', 'dev', name)
-            for proto in (6, 17):
-                run('ip', 'rule', 'add', 'priority', table, 'from', entry['consumer'] + '/32', 'ipproto', proto,
-                    'lookup', table, 'protocol', '186')
-            # 到出口的公网地址始终走底层，封装包不能走默认路由。
-            run('ip', 'route', 'replace', remote + '/32', 'via', str(_underlay_gateway()), 'dev', str(_underlay_device()))
-        else:
+        table = RULE_START + i
+        if own == entry['gateway']:
             run('ip', 'route', 'replace', 'table', table, entry['consumer'] + '/32', 'dev', name)
-            run('ip', 'rule', 'add', 'priority', table, 'from', '0.0.0.0/0', 'to', entry['consumer'] + '/32',
+            # Only replies arriving on the uplink need the post-DNAT route. Locally
+            # generated IPIP to exactly the same consumer must still use the mesh.
+            run('ip', 'rule', 'add', 'priority', RULE_START, 'iif', uplink, 'to', entry['consumer'] + '/32',
                 'lookup', table, 'protocol', '186')
-            run('sysctl', '-qw', 'net.ipv4.ip_forward=1')
-            run('sysctl', '-qw', 'net.ipv4.conf.all.rp_filter=0')
-    if entries:
-        run('sysctl', '-qw', 'net.ipv4.conf.all.rp_filter=0')
+        elif entry == consumers[0]:
+            # One default per consumer. Preserve a deterministic choice across renewals.
+            run('ip', 'route', 'replace', 'table', table, 'default', 'dev', name, 'src', own)
+            for proto in (6, 17):
+                run('ip', 'rule', 'add', 'priority', RULE_START + 2, 'iif', 'lo', 'ipproto', proto,
+                    'lookup', table, 'protocol', '186')
+    if consumers:
+        # Keep overlay peers, granted LAN prefixes, control and physical peer endpoints
+        # reachable while the exit default is active.
+        bypass = {str(ip.IPv4Address(addr)) + '/32' for addr in protected}
+        for entry in consumers:
+            bypass.add(entry['gateway'] + '/32')
+            if entry.get('outer'):
+                bypass.add(entry['outer'] + '/32')
+        for route in json.loads(run('ip', '-j', 'route', 'show', 'table', 'main')):
+            dev = route.get('dev', '')
+            if (dev == mesh or dev.startswith('axsn')) and route.get('dst') not in (None, 'default'):
+                bypass.add(str(ip.IPv4Network(route['dst'])))
+        for dst in sorted(bypass):
+            run('ip', 'rule', 'add', 'priority', RULE_START + 1, 'to', dst,
+                'lookup', 'main', 'protocol', '186')
+        for port in udp_ports:
+            run('ip', 'rule', 'add', 'priority', RULE_START + 1, 'ipproto', 17, 'sport', port,
+                'lookup', 'main', 'protocol', '186')
+    run('sysctl', '-qw', 'net.ipv4.conf.all.rp_filter=0')
 
 
 def _underlay_device():
@@ -117,42 +170,49 @@ def _underlay_device():
     raise ValueError('exit node requires an underlay default route')
 
 
-def _underlay_gateway():
-    for row in _default_routes():
-        if row.get('gateway'):
-            return row['gateway']
-    raise ValueError('exit node requires an underlay default gateway')
+def filter_rules(entries, own, seconds):
+    """Authorize inner TCP/UDP on the leased TUN before the terminal forward drop."""
+    lines = []
+    uplink = _underlay_device() if any(e['gateway'] == own for e in entries) and seconds else None
+    for i, e in enumerate(entries if seconds else ()):
+        name, consumer = e['interface'], e['consumer']
+        clients = f'ex_client_{i}'
+        lines.extend([f'add set inet axis_direct {clients} {{ type ipv4_addr; flags timeout; }}',
+                      f'flush set inet axis_direct {clients}',
+                      f'add element inet axis_direct {clients} {{ {consumer} timeout {seconds}s }}'])
+        if own == consumer:
+            original = f'output oifname "{name}"'
+            reply = f'input iifname "{name}"'
+        else:
+            original = f'forward iifname "{name}" oifname "{uplink}"'
+            reply = f'forward iifname "{uplink}" oifname "{name}"'
+        lines.append(f'add rule inet axis_direct {original} ip saddr @{clients} meta l4proto {{ tcp, udp }} '
+                     'ct direction original counter accept')
+        lines.append(f'add rule inet axis_direct {reply} ip daddr @{clients} meta l4proto {{ tcp, udp }} '
+                     'ct state established ct direction reply counter accept')
+    for chain, direction in (('input','iifname'), ('output','oifname'), ('forward','iifname'), ('forward','oifname')):
+        lines.append(f'add rule inet axis_direct {chain} {direction} "axex*" counter drop')
+    return lines
 
 
 def firewall(entries, own, mesh, seconds):
-    """NAT plus accept rules, all inside axis_direct so the terminal drop still applies."""
-    lines = []
-    if not entries or seconds <= 0:
-        return lines
-    lines += ['add table inet axis_exit', 'flush table inet axis_exit']
-    for chain in ('forward', 'postrouting'):
-        hooks = 'type nat hook postrouting priority srcnat; policy accept;' if chain == 'postrouting' else \
-                'type filter hook forward priority -5; policy accept;'
-        lines.append(f'add chain inet axis_exit {chain} {{ {hooks} }}')
-    underlay = _underlay_device()
-    for entry in entries:
-        consumer, gateway, name = entry['consumer'], entry['gateway'], entry['interface']
-        if own == gateway:
-            lines.append(f'add rule inet axis_exit forward iifname "{name}" oifname "{underlay}" counter accept')
-            lines.append(f'add rule inet axis_exit forward iifname "{underlay}" oifname "{name}" '
-                         f'ct state established,related counter accept')
-            lines.append(f'add rule inet axis_exit postrouting iifname "{name}" oifname "{underlay}" '
-                         f'ip saddr {consumer} counter masquerade')
-            lines.append(f'add rule inet axis_exit forward iifname "{name}" counter drop')
+    """Install source NAT only for exit pairs served by this gateway."""
+    gateways = [e for e in entries if e['gateway'] == own]
+    if not gateways or seconds <= 0:
+        return []
+    uplink = _underlay_device()
+    lines = ['add table inet axis_exit', 'flush table inet axis_exit',
+             'add chain inet axis_exit postrouting { type nat hook postrouting priority srcnat; policy accept; }']
+    for entry in gateways:
+        lines.append(f'add rule inet axis_exit postrouting iifname "{entry["interface"]}" oifname "{uplink}" '
+                     f'ip saddr {entry["consumer"]} counter masquerade')
     return lines
 
 
 def teardown_rules():
     """Remove the NAT table; safe to call when it was never created."""
-    result = sp.run(['nft', 'delete', 'table', 'inet', 'axis_exit'],
-                    capture_output=True, text=True, timeout=5)
-    if result.returncode and 'No such file' not in result.stderr:
-        raise OSError(result.stderr.strip())
+    sp.run(['nft', '-f', '-'], input='add table inet axis_exit\ndelete table inet axis_exit\n',
+           text=True, check=True, timeout=5)
 
 
 def schema(db):
@@ -163,14 +223,14 @@ def schema(db):
         PRIMARY KEY(device,consumer))''')
 
 
-def request(db, gateway, consumer):
+def request(db, gateway, consumer, owner=None):
     """A device offers itself as an exit node for one consumer device."""
     if gateway == consumer:
         raise ValueError('cannot exit through itself')
     owners = [r[0] for r in db.execute(
         'SELECT owner FROM sc_devices WHERE id IN (?,?) AND legacy_role IS NULL AND revoked=0 '
         'AND id NOT IN (SELECT device FROM sc_retired)', (gateway, consumer))]
-    if len(owners) != 2 or owners[0] != owners[1]:
+    if len(owners) != 2 or owners[0] != owners[1] or (owner is not None and owners[0] != owner):
         raise PermissionError
     if db.execute('INSERT OR IGNORE INTO sc_exit_nodes(device,consumer,approved,requested) VALUES(?,?,0,?)',
                   (gateway, consumer, int(__import__('time').time()))).rowcount:
@@ -178,9 +238,16 @@ def request(db, gateway, consumer):
 
 
 def approve(db, gateway, consumer):
-    if db.execute('UPDATE sc_exit_nodes SET approved=1 WHERE device=? AND consumer=? AND approved=0',
-                  (gateway, consumer)).rowcount:
+    changed = db.execute(
+        'UPDATE sc_exit_nodes SET approved=1 WHERE device=? AND consumer=? AND approved=0 '
+        'AND (SELECT COUNT(*) FROM sc_exit_nodes WHERE approved=1 AND ? IN (device,consumer)) < ? '
+        'AND (SELECT COUNT(*) FROM sc_exit_nodes WHERE approved=1 AND ? IN (device,consumer)) < ?',
+        (gateway, consumer, gateway, MAX_PAIRINGS, consumer, MAX_PAIRINGS)).rowcount
+    if changed:
         db.execute('UPDATE sc_policy SET desired=desired+1')
+    elif db.execute('SELECT 1 FROM sc_exit_nodes WHERE device=? AND consumer=? AND approved=0',
+                    (gateway, consumer)).fetchone():
+        raise PairingLimitError(f'每台设备最多可批准 {MAX_PAIRINGS} 组出口配对，请先撤销已有配对。')
 
 
 def revoke(db, gateway, consumer=None, owner=None):
@@ -207,16 +274,27 @@ def compile_entries(db, devices):
     Capped at MAX_PAIRINGS: normalized() rejects more than that, and shipping an
     oversized set would make the whole lease apply fail on the client.
     """
-    rows = db.execute('SELECT device,consumer FROM sc_exit_nodes WHERE approved=1').fetchall()
+    rows = db.execute('SELECT device,consumer FROM sc_exit_nodes WHERE approved=1 ORDER BY device,consumer').fetchall()
     out = []
+    per_device = {}
     for gateway, consumer in rows:
         if gateway not in devices or consumer not in devices:
             continue
         a, b = devices[gateway], devices[consumer]
         if a['owner'] != b['owner'] or gateway == consumer:
             continue
-        if len(out) >= MAX_PAIRINGS:
-            break
-        out.append({'gateway': str(ip.IPv4Interface(a['address']).ip),
-                    'consumer': str(ip.IPv4Interface(b['address']).ip)})
+        # 上限是「每台设备参与的配对数」，不是全系统总数：
+        # 全局截断会让同一账户里互不相关的其它配对悄悄失效
+        if per_device.get(gateway, 0) >= MAX_PAIRINGS or per_device.get(consumer, 0) >= MAX_PAIRINGS:
+            continue
+        per_device[gateway] = per_device.get(gateway, 0) + 1
+        per_device[consumer] = per_device.get(consumer, 0) + 1
+        entry = {'gateway': str(ip.IPv4Interface(a['address']).ip),
+                 'consumer': str(ip.IPv4Interface(b['address']).ip)}
+        # 出口的公网地址用于在消费端做回程例外路由；取设备自己观测到的地址
+        observed = db.execute('SELECT ip FROM sc_tcp_candidates WHERE device=? AND expires>?',
+                              (gateway, int(__import__('time').time()))).fetchone()
+        if observed:
+            entry['outer'] = str(ip.IPv4Address(observed[0]))
+        out.append(entry)
     return out

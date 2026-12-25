@@ -128,6 +128,9 @@ def emit(db, owner, event, payload):
         raise ValueError('unknown event')
     now = int(time.time())
     body = json.dumps(payload, separators=(',', ':'), sort_keys=True)
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sc_webhooks'").fetchone() is None:
+        # 没有接 Webhook 的部署不该因为缺少队列表而让业务写入失败
+        return
     for row in db.execute('SELECT id,events FROM sc_webhooks WHERE owner=? AND active=1', (owner,)):
         if event in row['events'].split():
             db.execute('INSERT INTO sc_webhook_queue(hook,event,payload,created,next_try) VALUES(?,?,?,?,?)',

@@ -83,30 +83,50 @@ class ConsumerRoutingTests(Harness):
     def entry(self):
         return sc_exit.normalized([{'consumer': '10.78.0.2', 'gateway': '10.78.0.1'}], '10.78.0.2')
 
-    def test_default_route_is_scoped_to_tcp_udp(self):
+    def test_rules_cover_all_sources_not_only_overlay(self):
+        # 普通应用从不绑定 overlay 源地址，规则若限定 from <overlay>/32 就永不命中
         entry = self.entry()
         sc_exit.install([dict(entry[0], interface='axis0')], '10.78.0.2', 'axis0')
         rule_calls = [c for c in self.fake.calls if c[:2] == ('ip', 'rule')]
         protos = {c[c.index('ipproto') + 1] for c in rule_calls if 'ipproto' in c}
-        # 只有 TCP/UDP 走默认路由，否则 AXIS 封装自身会被吸进 TUN 形成回环
         self.assertEqual(protos, {'6', '17'})
-        self.assertTrue(all('ipproto' in c for c in rule_calls), '不允许无协议限制的默认路由规则')
+        for call in rule_calls:
+            if 'ipproto' in call:
+                self.assertNotIn('from', call, '出口规则不能限定源地址')
 
-    def test_keeps_host_route_to_exit_node_over_underlay(self):
+    def test_encapsulation_destination_bypasses_the_exit_table(self):
+        # 封装包必须走主表：出口 overlay 地址与公网地址都要有例外规则
         entry = self.entry()
-        sc_exit.install([dict(entry[0], interface='axis0')], '10.78.0.2', 'axis0')
-        routes = [c for c in self.fake.calls if c[:3] == ('ip', 'route', 'replace')]
-        host = [c for c in routes if c[-1] == 'eth0' or 'eth0' in c]
-        self.assertTrue(host, '必须保留到出口的公网路由')
-        joined = ' '.join(' '.join(c) for c in host)
-        self.assertIn('10.78.0.1/32', joined)
+        sc_exit.install([dict(entry[0], interface='axis0', outer='10.99.1.1')], '10.78.0.2', 'axis0')
+        bypass = [c for c in self.fake.calls if c[:2] == ('ip', 'rule') and '10.78.0.1/32' in c]
+        self.assertTrue(bypass, '缺少到出口 overlay 地址的例外规则')
+        self.assertTrue(any('main' in c for c in bypass), '例外规则必须查主表')
+        outer = [c for c in self.fake.calls if c[:2] == ('ip', 'rule') and '10.99.1.1/32' in c]
+        self.assertTrue(outer, '缺少到出口公网地址的例外规则')
 
-    def test_refuses_without_underlay(self):
-        self.fake.default_gateway = None
-        self.fake.default_dev = None
+    def test_missing_tun_is_reported(self):
+        # 接口不存在时必须明确报错，而不是装出一套半成品规则
         entry = self.entry()
-        with self.assertRaises(ValueError):
+        self.fake.links = lambda: []
+        sc_exit.links = self.fake.links
+        with self.assertRaises(OSError):
             sc_exit.install([dict(entry[0], interface='axis0')], '10.78.0.2', 'axis0')
+
+
+class CleanupTests(unittest.TestCase):
+    def test_sysctls_restored_on_nft_failure(self):
+        from unittest.mock import patch
+        from sc_direct import Client
+        client = object.__new__(Client)
+        client.host_network = False
+        client.subnet_sysctls = {'net.ipv4.ip_forward': '0', 'net.ipv4.conf.all.rp_filter': '1'}
+        with (patch('sc_subnet_runtime.cleanup'), patch('sc_exit.cleanup'),
+              patch('sc_exit.teardown_rules', side_effect=OSError('nft failed')),
+              patch('sc_direct.sp.run') as run):
+            with self.assertRaisesRegex(OSError, 'nft failed'):
+                client.clear_routes()
+            run.assert_called_once_with(['sysctl', '-qw', 'net.ipv4.ip_forward=0', 'net.ipv4.conf.all.rp_filter=1'],
+                                        check=True, timeout=5)
 
 
 class FirewallTests(unittest.TestCase):
@@ -124,7 +144,8 @@ class FirewallTests(unittest.TestCase):
         self.assertIn('masquerade', joined)
         self.assertIn('ip saddr 10.78.0.2', joined)
         self.assertIn('oifname "eth0"', joined)
-        self.assertTrue(any('forward' in l and 'drop' in l for l in lines), '出口端需要有终结 drop')
+        filters = sc_exit.filter_rules(entries, '10.78.0.1', 60)
+        self.assertTrue(any('forward' in line and 'drop' in line for line in filters))
 
     def test_consumer_installs_no_nat(self):
         entries = [{'consumer': '10.78.0.2', 'gateway': '10.78.0.1', 'interface': 'axex1'}]
@@ -205,6 +226,42 @@ class PairingTests(unittest.TestCase):
             # 正常归属可以撤销
             sc_exit.revoke(db, a, b, owner='alice')
             self.assertEqual(db.execute('SELECT COUNT(*) FROM sc_exit_nodes').fetchone()[0], 0)
+
+    def test_caller_cannot_request_a_pair_owned_by_another_account(self):
+        a = self.dev('alice', 'exit', 'a'*64)
+        b = self.dev('alice', 'user', 'b'*64)
+        with self.store.transaction() as db, self.assertRaises(PermissionError):
+            sc_exit.request(db, a, b, owner='bob')
+
+    def test_pairing_limit_counts_both_roles_and_preserves_pending_request(self):
+        devices = [self.dev('alice', f'node{i}', f'{i:02x}' * 32) for i in range(7)]
+        common, *peers = devices
+        with self.store.transaction() as db:
+            for peer in peers[:4]:
+                sc_exit.request(db, common, peer)
+                sc_exit.approve(db, common, peer)
+            sc_exit.request(db, peers[4], common)
+            with self.assertRaises(sc_exit.PairingLimitError):
+                sc_exit.approve(db, peers[4], common)
+            sc_exit.request(db, peers[4], peers[5])
+            sc_exit.approve(db, peers[4], peers[5])
+            self.assertEqual(db.execute('SELECT SUM(approved) FROM sc_exit_nodes').fetchone()[0], 5)
+            sc_exit.revoke(db, common, peers[0])
+            sc_exit.approve(db, peers[4], common)
+            self.assertEqual(db.execute('SELECT SUM(approved) FROM sc_exit_nodes').fetchone()[0], 5)
+
+    def test_five_disjoint_pairs_all_reach_the_lease_compiler(self):
+        ids = [self.dev('alice', f'node{i}', f'{i:02x}' * 32) for i in range(10)]
+        pairs = list(zip(ids[::2], ids[1::2]))
+        with self.store.transaction() as db:
+            for gateway, consumer in pairs:
+                sc_exit.request(db, gateway, consumer, owner='alice')
+                sc_exit.approve(db, gateway, consumer)
+            devices = {row['id']: dict(row) for row in db.execute('SELECT * FROM sc_devices')}
+            entries = sc_exit.compile_entries(db, devices)
+            addresses = {ident: str(ipaddress.IPv4Interface(d['address']).ip) for ident, d in devices.items()}
+            self.assertCountEqual([(e['gateway'], e['consumer']) for e in entries],
+                                  [(addresses[g], addresses[c]) for g, c in pairs])
 
     def test_compile_entries_caps_pairings(self):
         # 超过上限的配对不能下发给客户端：那会让整个租约应用失败

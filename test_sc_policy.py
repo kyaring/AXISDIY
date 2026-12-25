@@ -92,6 +92,43 @@ class ExpansionTests(unittest.TestCase):
             sc_policy.expand(doc, ids)
 
 
+class IsolationTests(unittest.TestCase):
+    def test_one_owner_over_limit_does_not_break_others(self):
+        directory, store = db_of()
+        self.addCleanup(directory.cleanup)
+        alice = [add(store, 'alice', f'a{i}', ('%02x' % i) * 32) for i in range(6)]
+        bob = [add(store, 'bob', f'b{i}', ('%x' % (i + 10)) * 64) for i in range(3)]
+        with store.transaction() as db:
+            sc_policy.schema(db)
+            # alice 的策略远超展开上限，bob 的正常
+            ids = set(range(1, 120))
+            huge = {'tags': {f't{n}': sorted(ids) for n in range(40)},
+                    'rules': [{'src': f'tag:t{n}', 'dst': '*', 'ports': ['tcp:1', 'tcp:2', 'tcp:3']}
+                              for n in range(40)]}
+            db.execute('INSERT OR REPLACE INTO sc_policy_doc(owner,document) VALUES(?,?)',
+                       ('alice', __import__('json').dumps(huge)))
+            sc_policy.store(db, 'bob', {'tags': {'x': bob[:1]},
+                                        'rules': [{'src': 'tag:x', 'dst': 'device:%d' % bob[1], 'ports': ['tcp:22']}]})
+            devices = [dict(r) for r in db.execute('SELECT * FROM sc_devices')]
+            compiled = sc_policy.effective(db, devices)
+            # bob 的规则必须仍然生效，不受 alice 超限影响
+            self.assertIn((bob[0], bob[1], 'tcp', 22), compiled)
+
+    def test_saving_an_oversized_policy_is_rejected_up_front(self):
+        directory, store = db_of()
+        self.addCleanup(directory.cleanup)
+        for i in range(120):
+            add(store, 'alice', f'd{i}', ('%02x' % (i % 250)) * 32)
+        with store.transaction() as db:
+            sc_policy.schema(db)
+            ids = list(range(1, 120))
+            huge = {'tags': {f't{n}': ids for n in range(40)},
+                    'rules': [{'src': f'tag:t{n}', 'dst': '*', 'ports': ['tcp:1', 'tcp:2', 'tcp:3']}
+                              for n in range(40)]}
+            with self.assertRaises(ValueError):
+                sc_policy.store(db, 'alice', huge)
+
+
 class StoredPolicyTests(unittest.TestCase):
     def test_store_bumps_policy_version_only_on_change(self):
         directory, store = db_of()
