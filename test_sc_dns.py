@@ -51,6 +51,17 @@ class WireTests(unittest.TestCase):
         self.assertEqual(flags & 0x8000, 0x8000, '必须是应答位')
         self.assertEqual((qd, an), (1, 1))
         self.assertEqual(reply[-4:], bytes([10, 78, 0, 1]))
+        # 逐字段校验资源记录：字段写漏会让 glibc 判成无数据（曾因漏写 CLASS 出错）
+        offset = 12
+        while reply[offset]:
+            offset += reply[offset] + 1
+        offset += 5
+        name, rtype, rclass, ttl, rdlen = struct.unpack('!HHHIH', reply[offset:offset + 12])
+        self.assertEqual(name, 0xC00C, '名字必须压缩指针指回 question')
+        self.assertEqual(rtype, 1, 'TYPE 必须是 A')
+        self.assertEqual(rclass, 1, 'CLASS 必须是 IN')
+        self.assertEqual(rdlen, 4, 'RDLENGTH 必须是 4')
+        self.assertEqual(len(reply), offset + 12 + rdlen, '报文长度必须与声明一致')
 
     def test_unknown_name_is_not_answered_locally(self):
         self.assertIsNone(sc_dns.answer(sc_dns.build_query('example.com'), {'a.axis': '10.78.0.1'}))

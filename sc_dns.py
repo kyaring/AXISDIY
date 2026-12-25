@@ -123,7 +123,8 @@ def answer(packet, table, ttl=30):
         return empty_answer(packet)
     rdata = ipaddress.IPv4Address(address).packed
     header = struct.pack('!HHHHHH', qid, 0x8180, 1, 1, 0, 0)
-    record = struct.pack('!HHIH', 0xC00C, TYPE_A, CLASS_IN, ttl) + rdata
+    # NAME(指针) TYPE CLASS TTL RDLENGTH —— 四个字段都必须写进去
+    record = struct.pack('!HHHIH', 0xC00C, TYPE_A, CLASS_IN, ttl, len(rdata)) + rdata
     return header + question + record
 
 
