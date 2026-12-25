@@ -461,6 +461,12 @@ class Client(Mesh):
         entries = normalized(cfg.get('subnets', []), self.own, self.protected)
         if entries and self.host_network:
             raise ValueError("subnet routing requires a dedicated network namespace")
+        import sc_exit
+        exit_entries = sc_exit.normalized(cfg.get('exit', []), self.own, self.protected)
+        if exit_entries and self.host_network:
+            raise ValueError("exit node requires a dedicated network namespace")
+        # 两类条目共用同一个 helper：都是 TUN + IPIP，差别只在接受判据
+        entries = entries + exit_entries
         mesh = mesh_interface(self.own)
         if not mesh:
             raise OSError('direct interface unavailable')
@@ -491,11 +497,26 @@ class Client(Mesh):
                     time.sleep(.02)
                 else:
                     raise OSError('subnet TUN unavailable')
-                install(entries, self.own, mesh)
+                from sc_subnet_runtime import install as install_subnets
+                install_subnets([e for e in entries if e.get('kind') != 'exit'], self.own, mesh)
+                sc_exit.install([e for e in entries if e.get('kind') == 'exit'], self.own, mesh)
             if not entries:
                 for k,v in self.subnet_sysctls.items():
                     sp.run(['sysctl','-qw',k+'='+v],check=True,timeout=5)
             self.subnet_state = entries
+        exit_rows = [e for e in entries if e.get('kind') == 'exit']
+        ns = max(0, min(remaining, cfg['expires'] - time.time()))
+        if exit_rows:
+            from sc_subnet_runtime import firewall as base_firewall
+            try:
+                base_firewall([], self.own, mesh, ns)
+            except BaseException:
+                pass
+            nft = '\n'.join(sc_exit.firewall(exit_rows, self.own, mesh, ns))
+            if nft.strip():
+                sp.run(['nft', '-f', '-'], input=nft + '\n', text=True, check=True, timeout=5)
+        else:
+            sc_exit.teardown_rules()
         acl(cfg['rules'],min(remaining, cfg['expires']-time.time()), entries, self.own, mesh,dedicated=not self.host_network)
 
 
@@ -605,6 +626,8 @@ def worker(root, network_state, axis, endpoint):
                                 relay_policy(network_state/'relay-policy',rules,time.monotonic()+TTL)
                             from sc_subnet import compile_entries
                             subnet_entries = compile_entries(db, by_id)
+                            import sc_exit
+                            exit_entries = sc_exit.compile_entries(db, by_id)
                             for r in db.execute('SELECT * FROM sc_devices WHERE legacy_role IS NULL AND revoked=0'):
                                 retired = r['id'] not in by_id
                                 own = str(ipaddress.IPv4Interface(r['address']).ip)
@@ -625,6 +648,7 @@ def worker(root, network_state, axis, endpoint):
                                     cfg['relay'] = True
                                 cfg['policy_version'] = desired
                                 cfg['subnets'] = [] if retired else [e for e in subnet_entries if own in (e['consumer'], e['gateway'])]
+                                cfg['exit'] = [] if retired else [e for e in exit_entries if own in (e['consumer'], e['gateway'])]
                                 cfg['signature'] = base64.b64encode(key.sign(message('direct-lease',cfg))).decode()
                                 db.execute('INSERT INTO sc_configs VALUES(?,1,?) ON CONFLICT(device) DO UPDATE SET config=excluded.config,version=sc_configs.version+1',(r['id'],json.dumps(cfg)))
                             if desired != compiled_policy:

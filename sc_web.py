@@ -80,9 +80,10 @@ class Accounts(Registry):
             db.execute("CREATE TABLE IF NOT EXISTS sc_wan_issued(device INTEGER,version INTEGER,expires INTEGER,PRIMARY KEY(device,version))")
             db.execute("CREATE TABLE IF NOT EXISTS sc_wan_roster(id INTEGER PRIMARY KEY, digest TEXT, members TEXT)")
             db.execute('CREATE TABLE IF NOT EXISTS sc_wan_clients(device INTEGER PRIMARY KEY, wide INTEGER NOT NULL)')
-            import sc_subnet, sc_policy
+            import sc_subnet, sc_policy, sc_exit
             sc_subnet.schema(db)
             sc_policy.schema(db)
+            sc_exit.schema(db)
             db.execute("""CREATE TABLE IF NOT EXISTS sc_accounts(
                 owner TEXT PRIMARY KEY REFERENCES sc_users(id), salt BLOB NOT NULL,
                 verifier BLOB NOT NULL, role TEXT NOT NULL)""")
@@ -428,6 +429,19 @@ class Console(Handler):
                         '<label>端口<input required name="ports" placeholder="tcp:443"></label>',
                         '添加规则')
                     + view.table(['源','目标','端口','操作'], rule_rows, '暂无策略规则'))
+                import sc_exit as _exit
+                exit_rows = [(f"#{r[0]}", f"#{r[1]}", '已批准' if r[2] else '待批准',
+                              view.confirmation('撤销', self.form(s,'exit-revoke',
+                                  f'<input type="hidden" name="device" value="{r[0]}"><input type="hidden" name="consumer" value="{r[1]}">',
+                                  '确认撤销')))
+                             for r in db.execute('SELECT device,consumer,approved FROM sc_exit_nodes ORDER BY device')]
+                body += view.section('出口节点（全流量）',
+                    '<p>经指定的出口设备转发全部 TCP/UDP 流量，出口侧做源地址转换。需要设备运行在独立网络命名空间，且本机有可用的默认路由。</p>'
+                    + self.form(s, 'exit-request',
+                        '<label>出口设备 ID<input required name="device" type="number" min="1"></label>'
+                        '<label>使用该出口的设备 ID<input required name="consumer" type="number" min="1"></label>',
+                        '申请')
+                    + view.table(['出口设备','使用方','状态','操作'], exit_rows, '暂无出口节点配置'))
                 tokens = db.execute('SELECT id,name,scopes,created,expires,revoked,last_used '
                                     'FROM sc_api_tokens WHERE owner=? ORDER BY id', (owner,))
                 rows = [(str(r['id']), escape(r['name']), escape(r['scopes']),
@@ -513,7 +527,7 @@ class Console(Handler):
             wide = self.path.startswith('/admin/') or self.path in (
                 '/device-rename', '/device-retire', '/policy-tag', '/policy-tag-delete',
                 '/policy-rule', '/policy-rule-delete', '/api-token', '/api-token-revoke',
-                '/webhook', '/webhook-delete')
+                '/webhook', '/webhook-delete', '/exit-request', '/admin/exit-approve', '/exit-revoke')
             form = parse_qs(body, strict_parsing=True, max_num_fields=64 if wide else 6)
             if any(len(v) != 1 for v in form.values()):
                 raise ValueError
@@ -670,6 +684,18 @@ class Console(Handler):
                         doc['rules'].pop(index)
                         sc_policy.store(db, owner, doc)
                         sc_devices.audit(db, owner, '删除策略规则', str(index))
+                elif self.path in ('/exit-request', '/admin/exit-approve', '/exit-revoke'):
+                    import sc_exit
+                    if self.path == '/exit-request':
+                        sc_exit.request(db, int(fields['device']), int(fields['consumer']))
+                    elif self.path == '/admin/exit-approve':
+                        if db.execute('SELECT role FROM sc_accounts WHERE owner=?', (owner,)).fetchone()[0] != 'admin':
+                            raise PermissionError
+                        sc_exit.approve(db, int(fields['device']), int(fields['consumer']))
+                        sc_devices.audit(db, owner, '批准出口节点', f"{fields['device']}->{fields['consumer']}")
+                    else:
+                        sc_exit.revoke(db, int(fields['device']), int(fields.get('consumer', 0)) or None)
+                        sc_devices.audit(db, owner, '撤销出口节点', fields.get('device', ''))
                 elif self.path == '/tokens':
                     token = secrets.token_urlsafe(32)
                     db.execute('INSERT INTO sc_tokens(owner,hash,expires) VALUES(?,?,?)',
@@ -688,7 +714,7 @@ class Console(Handler):
                     '<button data-copy="command">复制启动命令</button>')+'<output role="status"></output><a href="/devices">返回设备列表</a>')
             for name in revoked:
                 self.server.drop_sessions(name)
-            s['feedback'] = {'/admin/subnet-approve':'子网已批准，等待端侧确认','/admin/subnet-revoke':'子网已撤销，等待端侧确认或租约到期','/subnet-grant':'子网授权已提交','/subnet-revoke':'子网授权已撤销','/withdraw':'token 已撤回','/admin/grant':'已提交授权','/admin/revoke':'已撤销授权','/admin/retire':'已提交设备撤销','/device-rename':'设备名称已更新','/device-retire':'设备已移除，相关授权同步撤销','/admin/capacity':'档位已更新','/admin/disable':'账户已禁用','/admin/enable':'账户已启用','/admin/role':'角色已更新','/admin/password':'密码已重置','/api-token':'API 令牌已创建','/api-token-revoke':'API 令牌已吊销','/webhook':'Webhook 已添加','/webhook-delete':'Webhook 已删除','/policy-tag':'标签已保存','/policy-tag-delete':'标签已删除','/policy-rule':'策略规则已添加','/policy-rule-delete':'策略规则已删除'}[self.path]
+            s['feedback'] = {'/admin/subnet-approve':'子网已批准，等待端侧确认','/admin/subnet-revoke':'子网已撤销，等待端侧确认或租约到期','/subnet-grant':'子网授权已提交','/subnet-revoke':'子网授权已撤销','/withdraw':'token 已撤回','/admin/grant':'已提交授权','/admin/revoke':'已撤销授权','/admin/retire':'已提交设备撤销','/device-rename':'设备名称已更新','/device-retire':'设备已移除，相关授权同步撤销','/admin/capacity':'档位已更新','/admin/disable':'账户已禁用','/admin/enable':'账户已启用','/admin/role':'角色已更新','/admin/password':'密码已重置','/api-token':'API 令牌已创建','/api-token-revoke':'API 令牌已吊销','/webhook':'Webhook 已添加','/webhook-delete':'Webhook 已删除','/policy-tag':'标签已保存','/policy-tag-delete':'标签已删除','/policy-rule':'策略规则已添加','/policy-rule-delete':'策略规则已删除','/exit-request':'出口节点申请已提交','/admin/exit-approve':'出口节点已批准','/exit-revoke':'出口节点已撤销'}[self.path]
             self.page(303, '', [('Location','/admin' if self.path.startswith('/admin/') else '/devices')])
         except CapacityError as error:
             self.json_page(409, {'error':str(error)})

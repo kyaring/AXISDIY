@@ -1,0 +1,211 @@
+"""Exit node: validation, route install and SNAT rule generation.
+
+The routing/NAT tests run against a fake `run`/`links`/`rules` so they assert
+exactly which commands would execute, without touching the host.
+"""
+import ipaddress
+import json
+import unittest
+
+import sc_exit
+
+
+class Fake:
+    def __init__(self, default_gateway='192.168.1.1', default_dev='eth0', mtu=1420):
+        self.calls = []
+        self.default_gateway = default_gateway
+        self.default_dev = default_dev
+        self.mtu = mtu
+
+    def run(self, *args):
+        self.calls.append(tuple(str(a) for a in args))
+        if args[:5] == ('ip', '-j', 'route', 'show', 'table'):
+            rows = []
+            if self.default_dev:
+                rows.append({'dst': 'default', 'dev': self.default_dev})
+            if self.default_gateway:
+                rows.append({'dst': 'default', 'gateway': self.default_gateway})
+            return json.dumps(rows)
+        return ''
+
+    def links(self):
+        return [{'ifname': 'axis0', 'mtu': self.mtu}]
+
+    def rules(self):
+        return []
+
+
+class Harness(unittest.TestCase):
+    def setUp(self):
+        self.fake = Fake()
+        self._orig = (sc_exit.run, sc_exit.links, sc_exit.rules)
+        sc_exit.run = self.fake.run
+        sc_exit.links = self.fake.links
+        sc_exit.rules = self.fake.rules
+
+    def tearDown(self):
+        sc_exit.run, sc_exit.links, sc_exit.rules = self._orig
+
+    def commands(self, prefix):
+        return [c for c in self.fake.calls if c[:len(prefix)] == prefix]
+
+
+class ValidationTests(unittest.TestCase):
+    def test_requires_self_in_pair(self):
+        with self.assertRaises(ValueError):
+            sc_exit.normalized([{'consumer': '10.78.0.2', 'gateway': '10.78.0.3'}], '10.78.0.1')
+
+    def test_rejects_self_pairing(self):
+        with self.assertRaises(ValueError):
+            sc_exit.normalized([{'consumer': '10.78.0.2', 'gateway': '10.78.0.2'}], '10.78.0.2')
+
+    def test_rejects_duplicates_and_excess(self):
+        with self.assertRaises(ValueError):
+            sc_exit.normalized([{'consumer': '10.78.0.2', 'gateway': '10.78.0.1'},
+                                {'consumer': '10.78.0.2', 'gateway': '10.78.0.1'}], '10.78.0.1')
+        many = [{'consumer': f'10.78.0.{i}', 'gateway': '10.78.0.1'} for i in range(2, 10)]
+        with self.assertRaises(ValueError):
+            sc_exit.normalized(many, '10.78.0.1')
+
+    def test_rejects_protected_address(self):
+        with self.assertRaises(ValueError):
+            sc_exit.normalized([{'consumer': '10.78.0.2', 'gateway': '10.78.0.1'}], '10.78.0.1',
+                               protected=['10.78.0.1'])
+
+    def test_assigns_stable_interface_name(self):
+        first = sc_exit.normalized([{'consumer': '10.78.0.2', 'gateway': '10.78.0.1'}], '10.78.0.1')[0]
+        second = sc_exit.normalized([{'consumer': '10.78.0.2', 'gateway': '10.78.0.1'}], '10.78.0.1')[0]
+        self.assertEqual(first['interface'], second['interface'])
+        self.assertTrue(first['interface'].startswith('axex'))
+
+
+class ConsumerRoutingTests(Harness):
+    def entry(self):
+        return sc_exit.normalized([{'consumer': '10.78.0.2', 'gateway': '10.78.0.1'}], '10.78.0.2')
+
+    def test_default_route_is_scoped_to_tcp_udp(self):
+        entry = self.entry()
+        sc_exit.install([dict(entry[0], interface='axis0')], '10.78.0.2', 'axis0')
+        rule_calls = [c for c in self.fake.calls if c[:2] == ('ip', 'rule')]
+        protos = {c[c.index('ipproto') + 1] for c in rule_calls if 'ipproto' in c}
+        # 只有 TCP/UDP 走默认路由，否则 AXIS 封装自身会被吸进 TUN 形成回环
+        self.assertEqual(protos, {'6', '17'})
+        self.assertTrue(all('ipproto' in c for c in rule_calls), '不允许无协议限制的默认路由规则')
+
+    def test_keeps_host_route_to_exit_node_over_underlay(self):
+        entry = self.entry()
+        sc_exit.install([dict(entry[0], interface='axis0')], '10.78.0.2', 'axis0')
+        routes = [c for c in self.fake.calls if c[:3] == ('ip', 'route', 'replace')]
+        host = [c for c in routes if c[-1] == 'eth0' or 'eth0' in c]
+        self.assertTrue(host, '必须保留到出口的公网路由')
+        joined = ' '.join(' '.join(c) for c in host)
+        self.assertIn('10.78.0.1/32', joined)
+
+    def test_refuses_without_underlay(self):
+        self.fake.default_gateway = None
+        self.fake.default_dev = None
+        entry = self.entry()
+        with self.assertRaises(ValueError):
+            sc_exit.install([dict(entry[0], interface='axis0')], '10.78.0.2', 'axis0')
+
+
+class FirewallTests(unittest.TestCase):
+    def setUp(self):
+        self._orig = (sc_exit._underlay_device,)
+        sc_exit._underlay_device = lambda: 'eth0'
+
+    def tearDown(self):
+        sc_exit._underlay_device = self._orig[0]
+
+    def test_masquerade_only_on_the_exit_node(self):
+        entries = [{'consumer': '10.78.0.2', 'gateway': '10.78.0.1', 'interface': 'axex1'}]
+        lines = sc_exit.firewall(entries, '10.78.0.1', 'axis0', 60)
+        joined = '\n'.join(lines)
+        self.assertIn('masquerade', joined)
+        self.assertIn('ip saddr 10.78.0.2', joined)
+        self.assertIn('oifname "eth0"', joined)
+        self.assertTrue(any('forward' in l and 'drop' in l for l in lines), '出口端需要有终结 drop')
+
+    def test_consumer_installs_no_nat(self):
+        entries = [{'consumer': '10.78.0.2', 'gateway': '10.78.0.1', 'interface': 'axex1'}]
+        lines = sc_exit.firewall(entries, '10.78.0.2', 'axis0', 60)
+        self.assertFalse(any('masquerade' in l for l in lines), '消费端不做 NAT')
+
+    def test_expired_lease_emits_nothing(self):
+        entries = [{'consumer': '10.78.0.2', 'gateway': '10.78.0.1', 'interface': 'axex1'}]
+        self.assertEqual(sc_exit.firewall(entries, '10.78.0.1', 'axis0', 0), [])
+
+    def test_nat_table_is_isolated_from_the_grant_table(self):
+        entries = [{'consumer': '10.78.0.2', 'gateway': '10.78.0.1', 'interface': 'axex1'}]
+        lines = sc_exit.firewall(entries, '10.78.0.1', 'axis0', 60)
+        self.assertTrue(any('table inet axis_exit' in l for l in lines))
+        self.assertFalse(any('table inet axis_direct' in l for l in lines), '不得破坏既有授权表')
+
+
+class PairingTests(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        from pathlib import Path as P
+        self.dir = tempfile.TemporaryDirectory()
+        root = P(self.dir.name); root.chmod(0o700)
+        from sc_web import Accounts
+        self.store = Accounts(str(root))
+        self.store.signup('alice', 'a-long-enough-password')
+        self.store.signup('bob', 'another-long-password')
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def dev(self, owner, name, fp):
+        with self.store.transaction() as db:
+            return self.store.register(db, owner, name, fp)['id']
+
+    def test_request_approve_and_revoke_bump_policy(self):
+        a = self.dev('alice', 'exit', 'a'*64)
+        b = self.dev('alice', 'user', 'b'*64)
+        with self.store.transaction() as db:
+            sc_exit.schema(db)
+            before = db.execute('SELECT desired FROM sc_policy').fetchone()[0]
+            sc_exit.request(db, a, b)
+            after_request = db.execute('SELECT desired FROM sc_policy').fetchone()[0]
+            self.assertEqual(after_request, before + 1)
+            sc_exit.approve(db, a, b)
+            self.assertEqual(db.execute('SELECT desired FROM sc_policy').fetchone()[0], before + 2)
+            self.assertEqual(db.execute('SELECT approved FROM sc_exit_nodes').fetchone()[0], 1)
+            sc_exit.revoke(db, a, b)
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM sc_exit_nodes').fetchone()[0], 0)
+
+    def test_cannot_exit_through_another_account(self):
+        a = self.dev('alice', 'exit', 'c'*64)
+        b = self.dev('bob', 'user', 'd'*64)
+        with self.store.transaction() as db:
+            sc_exit.schema(db)
+            with self.assertRaises(PermissionError):
+                sc_exit.request(db, a, b)
+
+    def test_cannot_exit_through_itself(self):
+        a = self.dev('alice', 'exit', 'e'*64)
+        with self.store.transaction() as db:
+            sc_exit.schema(db)
+            with self.assertRaises(ValueError):
+                sc_exit.request(db, a, a)
+
+    def test_compile_drops_unapproved_and_cross_owner(self):
+        a = self.dev('alice', 'exit', 'f'*64)
+        b = self.dev('alice', 'user', '1'*64)
+        c = self.dev('bob', 'other', '2'*64)
+        with self.store.transaction() as db:
+            sc_exit.schema(db)
+            sc_exit.request(db, a, b)
+            db.execute('INSERT INTO sc_exit_nodes(device,consumer,approved,requested) VALUES(?,?,1,0)', (a, c))
+            devices = {r['id']: dict(r) for r in db.execute('SELECT * FROM sc_devices')}
+            compiled = sc_exit.compile_entries(db, devices)
+            self.assertEqual(len(compiled), 0, '未批准与跨账户都必须被丢弃')
+            sc_exit.approve(db, a, b)
+            compiled = sc_exit.compile_entries(db, devices)
+            self.assertEqual(len(compiled), 1)
+            self.assertTrue(compiled[0]['consumer'].startswith('10.78.'))
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -127,6 +127,24 @@ def firewall(entries, own, mesh, seconds):
     return lines
 
 
+def _accepts(entry, own, outer_source, inner_source, inner_destination):
+    """Endpoint-prefix binding, widened for exit nodes which carry all destinations."""
+    if entry.get('kind') == 'exit':
+        if own == entry['gateway']:
+            return outer_source == entry['consumer'] and inner_source == entry['consumer']
+        return outer_source == entry['gateway'] and inner_destination == own
+    if own == entry['gateway']:
+        return (outer_source == entry['consumer'] and inner_source == entry['consumer']
+                and ip.IPv4Address(inner_destination) in ip.IPv4Network(entry['prefix']))
+    return (outer_source == entry['gateway'] and inner_destination == own
+            and ip.IPv4Address(inner_source) in ip.IPv4Network(entry['prefix']))
+
+
+def _encapsulate(packet, remote, own):
+    """Raw IPIP datagrams are addressed by sendto; the kernel adds the outer header."""
+    return packet
+
+
 def supervise(path):
     """TUN/IPIP bridge. All received outer packets already traverse Mesh and nft INPUT."""
     import ctypes
@@ -181,16 +199,13 @@ def supervise(path):
                     continue
                 # Explicit endpoint-prefix binding before TUN injection.
                 src, dst = socket.inet_ntoa(inner[12:16]), socket.inet_ntoa(inner[16:20])
-                allowed = next((e for e in entries if
-                    (own == e['gateway'] and addr[0] == e['consumer'] and src == e['consumer'] and ip.IPv4Address(dst) in ip.IPv4Network(e['prefix']))
-                    or (own == e['consumer'] and addr[0] == e['gateway'] and dst == own and ip.IPv4Address(src) in ip.IPv4Network(e['prefix']))
-                    ), None)
+                allowed = next((e for e in entries if _accepts(e, own, addr[0], src, dst)), None)
                 if allowed:
                     os.write(pairs[allowed['interface']][0],inner)
             else:
                 packet = os.read(source,65535)
                 try:
-                    sock.sendto(packet,(fds[source],0))
+                    sock.sendto(_encapsulate(packet, fds[source], own), (fds[source], 0))
                 except OSError as error:
                     if time.monotonic()-last_error > 30:
                         print('subnet path send failed:', error, flush=True)  # No coordinator fallback.
