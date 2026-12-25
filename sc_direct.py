@@ -284,6 +284,8 @@ class Client(Mesh):
         self.probe_set = None
         self.cached_roster = None
         self.subnet_state = None
+        self.dns = None
+        self.dns_state = {}
         self.subnet_proc = None
         self.subnet_sysctls = {}
         if not self.host_network:
@@ -371,9 +373,31 @@ class Client(Mesh):
                 for k,v in getattr(self,'subnet_sysctls',{}).items():
                     sp.run(['sysctl','-qw',k+'='+v],check=True,timeout=5)
                 self.subnet_state = None
+                if getattr(self, 'dns', None) is not None:
+                    self.dns.stop()
+                    self.dns = None
+                self.dns_state = {}
             finally:
                 super().stop()
                 acl([],0)
+
+    def update_dns(self, table):
+        """Keep one local resolver per process; only the table changes."""
+        import sc_dns
+        if getattr(self, 'dns', None) is None:
+            if not table:
+                return
+            self.dns = sc_dns.Resolver(table)
+            try:
+                self.dns.bind()
+            except OSError:
+                self.dns = None
+                return
+            import threading
+            threading.Thread(target=self.dns.serve_forever, daemon=True).start()
+        else:
+            self.dns.table = dict(table)
+        self.dns_state = dict(table)
 
     def apply(self, config):
         try:
@@ -504,6 +528,7 @@ class Client(Mesh):
                 for k,v in self.subnet_sysctls.items():
                     sp.run(['sysctl','-qw',k+'='+v],check=True,timeout=5)
             self.subnet_state = entries
+        self.update_dns(cfg.get('names') or {})
         exit_rows = [e for e in entries if e.get('kind') == 'exit']
         ns = max(0, min(remaining, cfg['expires'] - time.time()))
         if exit_rows:
@@ -628,6 +653,9 @@ def worker(root, network_state, axis, endpoint):
                             subnet_entries = compile_entries(db, by_id)
                             import sc_exit
                             exit_entries = sc_exit.compile_entries(db, by_id)
+                            import sc_dns
+                            name_tables = {owner: sc_dns.compile_names(db, owner)
+                                           for owner in {d['owner'] for d in by_id.values()}}
                             for r in db.execute('SELECT * FROM sc_devices WHERE legacy_role IS NULL AND revoked=0'):
                                 retired = r['id'] not in by_id
                                 own = str(ipaddress.IPv4Interface(r['address']).ip)
@@ -649,6 +677,7 @@ def worker(root, network_state, axis, endpoint):
                                 cfg['policy_version'] = desired
                                 cfg['subnets'] = [] if retired else [e for e in subnet_entries if own in (e['consumer'], e['gateway'])]
                                 cfg['exit'] = [] if retired else [e for e in exit_entries if own in (e['consumer'], e['gateway'])]
+                                cfg['names'] = {} if retired else name_tables.get(r['owner'], {})
                                 cfg['signature'] = base64.b64encode(key.sign(message('direct-lease',cfg))).decode()
                                 db.execute('INSERT INTO sc_configs VALUES(?,1,?) ON CONFLICT(device) DO UPDATE SET config=excluded.config,version=sc_configs.version+1',(r['id'],json.dumps(cfg)))
                             if desired != compiled_policy:

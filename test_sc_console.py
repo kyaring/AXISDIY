@@ -186,6 +186,7 @@ class ReleaseBundleTests(unittest.TestCase):
                 self.assertIn('sc_api_routes.py', names, role)
                 self.assertIn('sc_policy.py', names, role)
                 self.assertIn('sc_exit.py', names, role)
+                self.assertIn('sc_dns.py', names, role)
                 self.assertIn('sc_identity.py', names, role)
 
 
