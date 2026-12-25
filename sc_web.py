@@ -80,8 +80,9 @@ class Accounts(Registry):
             db.execute("CREATE TABLE IF NOT EXISTS sc_wan_issued(device INTEGER,version INTEGER,expires INTEGER,PRIMARY KEY(device,version))")
             db.execute("CREATE TABLE IF NOT EXISTS sc_wan_roster(id INTEGER PRIMARY KEY, digest TEXT, members TEXT)")
             db.execute('CREATE TABLE IF NOT EXISTS sc_wan_clients(device INTEGER PRIMARY KEY, wide INTEGER NOT NULL)')
-            import sc_subnet
+            import sc_subnet, sc_policy
             sc_subnet.schema(db)
+            sc_policy.schema(db)
             db.execute("""CREATE TABLE IF NOT EXISTS sc_accounts(
                 owner TEXT PRIMARY KEY REFERENCES sc_users(id), salt BLOB NOT NULL,
                 verifier BLOB NOT NULL, role TEXT NOT NULL)""")
@@ -400,6 +401,33 @@ class Console(Handler):
                 audit = [(time.strftime('%m-%d %H:%M', time.localtime(r[0])), escape(r[1]), escape(r[2]), escape(r[3])[:80])
                          for r in db.execute('SELECT at,actor,action,detail FROM sc_audit ORDER BY id DESC LIMIT 50')]
                 body += view.section('操作记录', view.table(['时间','账户','动作','对象'], audit, '暂无管理员操作记录'))
+                import sc_policy
+                doc = sc_policy.load(db, owner)
+                tag_rows = [(escape(name), ', '.join(f'#{i}' for i in ids) or '—',
+                             view.confirmation('删除', self.form(s,'policy-tag-delete',
+                                 f'<input type="hidden" name="tag" value="{escape(name)}">', '确认删除')))
+                            for name, ids in doc['tags'].items()]
+                body += view.section('标签',
+                    '<p>标签把设备分组，规则按标签授权，无需逐台点选。</p>'
+                    + self.form(s, 'policy-tag',
+                        '<label>标签名<input required name="tag" maxlength="32"></label>'
+                        '<label>设备 ID（逗号分隔）<input required name="devices" placeholder="3,7,12"></label>',
+                        '保存标签')
+                    + view.table(['标签','成员设备','操作'], tag_rows, '暂无标签'))
+                rule_rows = [(escape(r['src']), escape(r['dst']), escape(', '.join(r['ports'])),
+                              view.confirmation('删除', self.form(s,'policy-rule-delete',
+                                  f'<input type="hidden" name="index" value="{i}">', '确认删除')))
+                             for i, r in enumerate(doc['rules'])]
+                body += view.section('策略规则',
+                    '<p>选择器：<code>tag:名称</code>、<code>device:ID</code> 或 <code>*</code>；端口写 <code>tcp:443</code> 或 <code>udp:1000-2000</code>，多个用逗号分隔。<strong>默认拒绝</strong>：只有命中规则或显式授权的流量才放行。</p>'
+                    + self.form(s, 'policy-rule',
+                        '<label>源<select name="src">' + ''.join(f'<option>tag:{escape(n)}</option>' for n in doc['tags'])
+                        + '<option>*</option></select></label>'
+                        '<label>目标<select name="dst">' + ''.join(f'<option>tag:{escape(n)}</option>' for n in doc['tags'])
+                        + '<option>*</option></select></label>'
+                        '<label>端口<input required name="ports" placeholder="tcp:443"></label>',
+                        '添加规则')
+                    + view.table(['源','目标','端口','操作'], rule_rows, '暂无策略规则'))
                 tokens = db.execute('SELECT id,name,scopes,created,expires,revoked,last_used '
                                     'FROM sc_api_tokens WHERE owner=? ORDER BY id', (owner,))
                 rows = [(str(r['id']), escape(r['name']), escape(r['scopes']),
@@ -482,7 +510,10 @@ class Console(Handler):
                 return self.json_page(201 if operation == 'enroll' else 200, result)
             if self.headers.get_content_type() != 'application/x-www-form-urlencoded':
                 raise ValueError
-            wide = self.path.startswith('/admin/') or self.path in ('/device-rename', '/device-retire')
+            wide = self.path.startswith('/admin/') or self.path in (
+                '/device-rename', '/device-retire', '/policy-tag', '/policy-tag-delete',
+                '/policy-rule', '/policy-rule-delete', '/api-token', '/api-token-revoke',
+                '/webhook', '/webhook-delete')
             form = parse_qs(body, strict_parsing=True, max_num_fields=64 if wide else 6)
             if any(len(v) != 1 for v in form.values()):
                 raise ValueError
@@ -607,6 +638,38 @@ class Console(Handler):
                                       (int(fields['id']), owner)).rowcount != 1:
                             raise ValueError('unknown webhook')
                         sc_devices.audit(db, owner, '删除 Webhook', fields['id'])
+                elif self.path in ('/policy-tag','/policy-tag-delete','/policy-rule','/policy-rule-delete'):
+                    import sc_policy
+                    if db.execute('SELECT role FROM sc_accounts WHERE owner=?', (owner,)).fetchone()[0] != 'admin':
+                        raise PermissionError
+                    doc = sc_policy.load(db, owner)
+                    if self.path == '/policy-tag':
+                        ids = [int(x) for x in str(fields.get('devices','')).replace(' ', '').split(',') if x]
+                        own = {r[0] for r in db.execute('SELECT id FROM sc_devices WHERE owner=? AND legacy_role IS NULL', (owner,))}
+                        if not set(ids) <= own:
+                            raise PermissionError
+                        doc['tags'][fields['tag']] = ids
+                        sc_policy.store(db, owner, doc)
+                        sc_devices.audit(db, owner, '保存标签', fields['tag'])
+                    elif self.path == '/policy-tag-delete':
+                        doc['tags'].pop(fields.get('tag'), None)
+                        sc_policy.store(db, owner, doc)
+                        sc_devices.audit(db, owner, '删除标签', fields.get('tag',''))
+                    elif self.path == '/policy-rule':
+                        doc['rules'].append({'src': fields.get('src'), 'dst': fields.get('dst'),
+                                             'ports': [x.strip() for x in str(fields.get('ports','')).split(',') if x.strip()]})
+                        sc_policy.store(db, owner, doc)
+                        sc_devices.audit(db, owner, '添加策略规则', f"{fields.get('src')} -> {fields.get('dst')}")
+                    else:
+                        try:
+                            index = int(fields.get('index','-1'))
+                        except ValueError:
+                            raise ValueError
+                        if not 0 <= index < len(doc['rules']):
+                            raise ValueError
+                        doc['rules'].pop(index)
+                        sc_policy.store(db, owner, doc)
+                        sc_devices.audit(db, owner, '删除策略规则', str(index))
                 elif self.path == '/tokens':
                     token = secrets.token_urlsafe(32)
                     db.execute('INSERT INTO sc_tokens(owner,hash,expires) VALUES(?,?,?)',
@@ -625,7 +688,7 @@ class Console(Handler):
                     '<button data-copy="command">复制启动命令</button>')+'<output role="status"></output><a href="/devices">返回设备列表</a>')
             for name in revoked:
                 self.server.drop_sessions(name)
-            s['feedback'] = {'/admin/subnet-approve':'子网已批准，等待端侧确认','/admin/subnet-revoke':'子网已撤销，等待端侧确认或租约到期','/subnet-grant':'子网授权已提交','/subnet-revoke':'子网授权已撤销','/withdraw':'token 已撤回','/admin/grant':'已提交授权','/admin/revoke':'已撤销授权','/admin/retire':'已提交设备撤销','/device-rename':'设备名称已更新','/device-retire':'设备已移除，相关授权同步撤销','/admin/capacity':'档位已更新','/admin/disable':'账户已禁用','/admin/enable':'账户已启用','/admin/role':'角色已更新','/admin/password':'密码已重置','/api-token':'API 令牌已创建','/api-token-revoke':'API 令牌已吊销','/webhook':'Webhook 已添加','/webhook-delete':'Webhook 已删除'}[self.path]
+            s['feedback'] = {'/admin/subnet-approve':'子网已批准，等待端侧确认','/admin/subnet-revoke':'子网已撤销，等待端侧确认或租约到期','/subnet-grant':'子网授权已提交','/subnet-revoke':'子网授权已撤销','/withdraw':'token 已撤回','/admin/grant':'已提交授权','/admin/revoke':'已撤销授权','/admin/retire':'已提交设备撤销','/device-rename':'设备名称已更新','/device-retire':'设备已移除，相关授权同步撤销','/admin/capacity':'档位已更新','/admin/disable':'账户已禁用','/admin/enable':'账户已启用','/admin/role':'角色已更新','/admin/password':'密码已重置','/api-token':'API 令牌已创建','/api-token-revoke':'API 令牌已吊销','/webhook':'Webhook 已添加','/webhook-delete':'Webhook 已删除','/policy-tag':'标签已保存','/policy-tag-delete':'标签已删除','/policy-rule':'策略规则已添加','/policy-rule-delete':'策略规则已删除'}[self.path]
             self.page(303, '', [('Location','/admin' if self.path.startswith('/admin/') else '/devices')])
         except CapacityError as error:
             self.json_page(409, {'error':str(error)})

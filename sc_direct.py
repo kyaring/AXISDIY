@@ -595,11 +595,11 @@ def worker(root, network_state, axis, endpoint):
                                 db.execute('DELETE FROM sc_wan_issued')
                             else:
                                 db.execute('DELETE FROM sc_wan_issued WHERE expires<=?',(now,))
-                            rules = []
                             by_id = {r['id']:r for r in devices}
-                            for src,dst,proto,port in db.execute('SELECT * FROM sc_grants'):
-                                if src in by_id and dst in by_id and proto in ('tcp', 'udp') and by_id[src]['owner']==by_id[dst]['owner']:
-                                    rules.append((str(ipaddress.IPv4Interface(by_id[src]['address']).ip),str(ipaddress.IPv4Interface(by_id[dst]['address']).ip),proto,port))
+                            import sc_policy
+                            effective = [(src,dst,proto,port) for src,dst,proto,port in sc_policy.effective(db, devices)
+                                         if src in by_id and dst in by_id and proto in ('tcp', 'udp')]
+                            rules = sc_policy.as_tuples(effective, by_id)
                             relay_enabled = os.environ.get('AXIS_SC_RELAY') == '1'
                             if relay_enabled:
                                 relay_policy(network_state/'relay-policy',rules,time.monotonic()+TTL)

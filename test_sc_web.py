@@ -138,6 +138,26 @@ def run(root, lifecycle=False):
             assert request('/api-token-revoke',dict(id=token_id,csrf=ac),admin)[0]==303
             with store.transaction() as db:
                 assert db.execute('SELECT revoked FROM sc_api_tokens WHERE id=?',(token_id,)).fetchone()[0]==1
+            # 策略语言：标签与规则在管理页可用
+            policy_page = request('/admin',cookie=admin)[1]
+            for marker in ('标签','策略规则','policy-tag','policy-rule'):
+                assert marker in policy_page, marker
+            # 管理员的标签成员必须是自己账户的设备；冒用他人设备 ID 必须拒绝
+            assert request('/policy-tag',dict(tag='web',devices=str(did),csrf=ac),admin)[0]==403
+            with store.transaction() as db:
+                admin_dev = store.register(db, 'admin', 'admin-node', 'f'*64)['id']
+            assert request('/policy-tag',dict(tag='web',devices=str(admin_dev),csrf=ac),admin)[0]==303
+            assert request('/policy-rule',dict(src='tag:web',dst='*',ports='tcp:443',csrf=ac),admin)[0]==303
+            assert request('/policy-rule',dict(src='*',dst='*',ports='not-a-port',csrf=ac),admin)[0]==400
+            with store.transaction() as db:
+                import sc_policy
+                doc = sc_policy.load(db, 'admin')
+            assert doc['tags'].get('web') == [admin_dev], doc
+            assert doc['rules'] and doc['rules'][0]['ports'] == ['tcp:443'], doc
+            # 普通用户无权改策略
+            assert request('/policy-tag',dict(tag='x',devices='1',csrf=ca),a)[0]==403
+            assert request('/policy-rule-delete',dict(index='0',csrf=ac),admin)[0]==303
+            assert request('/policy-tag-delete',dict(tag='web',csrf=ac),admin)[0]==303
             assert request('/webhook',dict(url='https://example.com/h',event='device.retired',csrf=ac),admin)[0]==303
             assert request('/webhook',dict(url='http://plain.example.com/h',event='device.retired',csrf=ac),admin)[0]==400
             assert request('/device-retire',dict(id=did,csrf=ca),a)[0]==303
