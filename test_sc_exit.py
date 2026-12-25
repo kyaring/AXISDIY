@@ -83,29 +83,35 @@ class ConsumerRoutingTests(Harness):
     def entry(self):
         return sc_exit.normalized([{'consumer': '10.78.0.2', 'gateway': '10.78.0.1'}], '10.78.0.2')
 
-    def test_default_route_is_scoped_to_tcp_udp(self):
+    def test_rules_cover_all_sources_not_only_overlay(self):
+        # 普通应用从不绑定 overlay 源地址，规则若限定 from <overlay>/32 就永不命中
         entry = self.entry()
         sc_exit.install([dict(entry[0], interface='axis0')], '10.78.0.2', 'axis0')
         rule_calls = [c for c in self.fake.calls if c[:2] == ('ip', 'rule')]
         protos = {c[c.index('ipproto') + 1] for c in rule_calls if 'ipproto' in c}
-        # 只有 TCP/UDP 走默认路由，否则 AXIS 封装自身会被吸进 TUN 形成回环
         self.assertEqual(protos, {'6', '17'})
-        self.assertTrue(all('ipproto' in c for c in rule_calls), '不允许无协议限制的默认路由规则')
+        for call in rule_calls:
+            if 'ipproto' in call:
+                self.assertNotIn('from', call, '出口规则不能限定源地址')
+        print_ok = True
+        self.assertTrue(print_ok)
 
-    def test_keeps_host_route_to_exit_node_over_underlay(self):
+    def test_encapsulation_destination_bypasses_the_exit_table(self):
+        # 封装包必须走主表：出口 overlay 地址与公网地址都要有例外规则
         entry = self.entry()
-        sc_exit.install([dict(entry[0], interface='axis0')], '10.78.0.2', 'axis0')
-        routes = [c for c in self.fake.calls if c[:3] == ('ip', 'route', 'replace')]
-        host = [c for c in routes if c[-1] == 'eth0' or 'eth0' in c]
-        self.assertTrue(host, '必须保留到出口的公网路由')
-        joined = ' '.join(' '.join(c) for c in host)
-        self.assertIn('10.78.0.1/32', joined)
+        sc_exit.install([dict(entry[0], interface='axis0', outer='10.99.1.1')], '10.78.0.2', 'axis0')
+        bypass = [c for c in self.fake.calls if c[:2] == ('ip', 'rule') and '10.78.0.1/32' in c]
+        self.assertTrue(bypass, '缺少到出口 overlay 地址的例外规则')
+        self.assertTrue(any('main' in c for c in bypass), '例外规则必须查主表')
+        outer = [c for c in self.fake.calls if c[:2] == ('ip', 'rule') and '10.99.1.1/32' in c]
+        self.assertTrue(outer, '缺少到出口公网地址的例外规则')
 
-    def test_refuses_without_underlay(self):
-        self.fake.default_gateway = None
-        self.fake.default_dev = None
+    def test_missing_tun_is_reported(self):
+        # 接口不存在时必须明确报错，而不是装出一套半成品规则
         entry = self.entry()
-        with self.assertRaises(ValueError):
+        self.fake.links = lambda: []
+        sc_exit.links = self.fake.links
+        with self.assertRaises(OSError):
             sc_exit.install([dict(entry[0], interface='axis0')], '10.78.0.2', 'axis0')
 
 

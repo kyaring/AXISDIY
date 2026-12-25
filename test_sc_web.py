@@ -130,7 +130,17 @@ def run(root, lifecycle=False):
             for marker in ('API 令牌','Webhook','api-token','webhook'):
                 assert marker in admin_page, marker
             ac = csrf(admin)
-            assert request('/api-token',dict(name='ci',scope='devices:read',days='30',csrf=ac),admin)[0]==303
+            # 凭据必须当次返回，不能只入库而不显示
+            st, page, _ = request('/api-token',dict(name='ci',scope='devices:read',days='30',csrf=ac),admin)
+            assert st == 200, st
+            m = re.search(r'<pre id="secret">(axis_[A-Za-z0-9_-]+)</pre>', page)
+            assert m, '创建令牌后没有显示令牌本身'
+            shown = m.group(1)
+            with store.transaction() as db:
+                assert db.execute('SELECT 1 FROM sc_api_tokens WHERE name=?',('ci',)).fetchone()
+            st, page, _ = request('/webhook',dict(url='https://example.com/hk',event='device.retired',csrf=ac),admin)
+            assert st == 200, st
+            assert re.search(r'<pre id="secret">[A-Za-z0-9_-]{20,}</pre>', page), '创建 Webhook 后没有显示密钥'
             admin_page = request('/admin',cookie=admin)[1]
             assert 'ci' in admin_page
             with store.transaction() as db:
@@ -163,7 +173,7 @@ def run(root, lifecycle=False):
                 import sc_policy
                 assert sc_policy.load(db,'admin')['rules']==[]
             assert request('/policy-tag-delete',dict(tag='web',csrf=ac),admin)[0]==303
-            assert request('/webhook',dict(url='https://example.com/h',event='device.retired',csrf=ac),admin)[0]==303
+            # https 的 Webhook 已在上面覆盖（含密钥回显）；这里验证非 https 被拒
             assert request('/webhook',dict(url='http://plain.example.com/h',event='device.retired',csrf=ac),admin)[0]==400
             assert request('/device-retire',dict(id=did,csrf=ca),a)[0]==303
             with store.transaction() as db:

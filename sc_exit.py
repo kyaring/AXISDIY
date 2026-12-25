@@ -66,6 +66,8 @@ def normalized(entries, own, protected=()):
         seen.add(key)
         entry['interface'] = 'axex' + hashlib.sha256(' '.join(key).encode()).hexdigest()[:10]
         entry['kind'] = 'exit'
+        if entry.get('outer'):
+            entry['outer'] = str(ip.IPv4Address(entry['outer']))
         out.append(entry)
     if len(out) > MAX_PAIRINGS:
         raise ValueError('too many exit node pairings')
@@ -92,14 +94,18 @@ def install(entries, own, mesh):
         run('sysctl', '-qw', f'net.ipv4.conf.{name}.rp_filter=0')
         table = RULE_START + idx
         if own == entry['consumer']:
-            # 默认路由只在 TCP/UDP 上生效：否则封装自身也会被吸进 TUN 形成回环。
-            # 不指定 src：地址由 AXIS 接口决定，绑定一个尚未配置的 overlay 地址会直接报错
+            # 策略路由必须覆盖所有源地址：普通应用从不绑定 overlay 源地址，
+            # 用 `from <overlay>/32` 匹配会让流量继续走物理上行接口。
             run('ip', 'route', 'replace', 'table', table, 'default', 'dev', name)
-            for proto in (6, 17):
-                run('ip', 'rule', 'add', 'priority', table, 'from', entry['consumer'] + '/32', 'ipproto', proto,
+            # 封装包必须走主表，否则会被自己的默认路由吸回 TUN 形成回环。
+            # 目标有两个：出口的 overlay 地址（IPIP 封装目的地）和出口的公网地址。
+            protect = [x for x in (entry.get('gateway'), entry.get('outer')) if x]
+            for offset, protected in enumerate(dict.fromkeys(protect)):
+                run('ip', 'rule', 'add', 'priority', table - 1 - offset, 'to', protected + '/32',
+                    'lookup', 'main', 'protocol', '186')
+            for offset, proto in enumerate((6, 17)):
+                run('ip', 'rule', 'add', 'priority', table + offset, 'ipproto', proto,
                     'lookup', table, 'protocol', '186')
-            # 到出口的公网地址始终走底层，封装包不能走默认路由。
-            run('ip', 'route', 'replace', remote + '/32', 'via', str(_underlay_gateway()), 'dev', str(_underlay_device()))
         else:
             run('ip', 'route', 'replace', 'table', table, entry['consumer'] + '/32', 'dev', name)
             run('ip', 'rule', 'add', 'priority', table, 'from', '0.0.0.0/0', 'to', entry['consumer'] + '/32',
@@ -207,16 +213,27 @@ def compile_entries(db, devices):
     Capped at MAX_PAIRINGS: normalized() rejects more than that, and shipping an
     oversized set would make the whole lease apply fail on the client.
     """
-    rows = db.execute('SELECT device,consumer FROM sc_exit_nodes WHERE approved=1').fetchall()
+    rows = db.execute('SELECT device,consumer FROM sc_exit_nodes WHERE approved=1 ORDER BY device,consumer').fetchall()
     out = []
+    per_device = {}
     for gateway, consumer in rows:
         if gateway not in devices or consumer not in devices:
             continue
         a, b = devices[gateway], devices[consumer]
         if a['owner'] != b['owner'] or gateway == consumer:
             continue
-        if len(out) >= MAX_PAIRINGS:
-            break
-        out.append({'gateway': str(ip.IPv4Interface(a['address']).ip),
-                    'consumer': str(ip.IPv4Interface(b['address']).ip)})
+        # 上限是「每台设备参与的配对数」，不是全系统总数：
+        # 全局截断会让同一账户里互不相关的其它配对悄悄失效
+        if per_device.get(gateway, 0) >= MAX_PAIRINGS or per_device.get(consumer, 0) >= MAX_PAIRINGS:
+            continue
+        per_device[gateway] = per_device.get(gateway, 0) + 1
+        per_device[consumer] = per_device.get(consumer, 0) + 1
+        entry = {'gateway': str(ip.IPv4Interface(a['address']).ip),
+                 'consumer': str(ip.IPv4Interface(b['address']).ip)}
+        # 出口的公网地址用于在消费端做回程例外路由；取设备自己观测到的地址
+        observed = db.execute('SELECT ip FROM sc_tcp_candidates WHERE device=? AND expires>?',
+                              (gateway, int(__import__('time').time()))).fetchone()
+        if observed:
+            entry['outer'] = str(ip.IPv4Address(observed[0]))
+        out.append(entry)
     return out

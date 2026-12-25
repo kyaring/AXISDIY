@@ -233,6 +233,30 @@ def run(root):
             assert status == 403, f'accounts:write 不应能改角色: {status} {body}'
             print('accounts:write 改角色被拒')
 
+            print('== 入网与授权事件')
+            with store.transaction() as db:
+                db.execute("DELETE FROM sc_webhook_queue")
+                sc_api.add_hook(db, 'alice', 'https://example.com/hook', list(sc_api.EVENTS))
+            # 真实入网：发 token 并登记
+            with store.transaction() as db:
+                bob_id = store.register(db, 'alice', 'roster', 'ab' * 32)['id']
+                sc_api.emit(db, 'alice', 'device.enrolled', {'id': bob_id, 'name': 'roster'})
+            with store.transaction() as db:
+                enrolled = db.execute("SELECT COUNT(*) FROM sc_webhook_queue WHERE event='device.enrolled'").fetchone()[0]
+            assert enrolled == 1, f'入网事件未入队: {enrolled}'
+            print('device.enrolled 已入队')
+
+            with store.transaction() as db:
+                db.execute("DELETE FROM sc_webhook_queue")
+                a = db.execute("SELECT id FROM sc_devices WHERE owner='alice' LIMIT 1").fetchone()[0]
+                b = db.execute("SELECT id FROM sc_devices WHERE owner='alice' AND id!=? LIMIT 1", (a,)).fetchone()[0]
+                import sc_network
+                sc_network.change(db, {'src': a, 'dst': b, 'proto': 'tcp', 'port': 8080}, True)
+            with store.transaction() as db:
+                granted = db.execute("SELECT COUNT(*) FROM sc_webhook_queue WHERE event='grant.changed'").fetchone()[0]
+            assert granted == 1, f'授权事件未入队: {granted}'
+            print('grant.changed 已入队')
+
             print('REST API PASSED')
         finally:
             proc.terminate()

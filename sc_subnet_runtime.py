@@ -178,6 +178,14 @@ def supervise(path):
         fcntl.ioctl(fd, 0x400454ca, struct.pack('16sH',name.encode(),0x0001|0x1000))
         pairs[name] = (fd, remote)
         fds[fd] = remote
+        # 新建的 TUN 默认是 DOWN，必须显式拉起；否则包只进队列，永远不流动。
+        # 子网条目由 install() 负责置 up，出口条目没有那道工序，只能在这里统一做。
+        sp.run(['ip', 'link', 'set', name, 'up'], capture_output=True, timeout=5)
+        # 严格反向路径校验会丢弃来自 overlay 的 IPIP 包。内核默认值因发行版而异
+        # （Debian 系 default.rp_filter 可为 2），必须在收包接口上关掉。
+        for key in (f'net.ipv4.conf.{name}.rp_filter', f'net.ipv4.conf.{mesh}.rp_filter',
+                    'net.ipv4.conf.all.rp_filter'):
+            sp.run(['sysctl', '-qw', key + '=0'], capture_output=True, timeout=5)
     incoming = {remote for fd,remote in pairs.values()}
     last_error = 0
     # The state file is only written after signature and monotonic lease validation.

@@ -546,7 +546,10 @@ class Client(Mesh):
             sc_exit.teardown_rules()
             if not self.host_network:
                 sc_exit.cleanup()
-        acl(cfg['rules'],min(remaining, cfg['expires']-time.time()), entries, self.own, mesh,dedicated=not self.host_network)
+        # ACL 的子网部分只认子网字段；出口条目没有 prefix/proto/port，混在一起会 KeyError
+        subnet_only = [e for e in entries if e.get('kind') != 'exit']
+        acl(cfg['rules'],min(remaining, cfg['expires']-time.time()), subnet_only, self.own, mesh,
+            dedicated=not self.host_network)
 
 
 def worker(root, network_state, axis, endpoint):

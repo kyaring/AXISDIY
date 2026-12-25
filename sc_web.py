@@ -261,6 +261,10 @@ class Accounts(Registry):
         device = self.register(db, row['owner'], name, fingerprint)
         db.execute('INSERT OR REPLACE INTO sc_wan_clients VALUES(?,?)',(device['id'],wide))
         db.execute('UPDATE sc_tokens SET consumed=? WHERE id=?', (now, row['id']))
+        # 事件必须与业务变更同事务入队，否则会出现「设备已入网但没有事件」
+        import sc_api
+        sc_api.emit(db, row['owner'], 'device.enrolled',
+                    {'id': device['id'], 'name': name})
         return device
 
 
@@ -554,6 +558,7 @@ class Console(Handler):
                 session['admin'] = account['role'] == 'admin'
                 return self.page(303, '', headers + [('Location', '/admin' if account['role']=='admin' else '/devices')])
             revoked = []
+            deliver = None
             s = self.current()
             if not s or not hmac.compare_digest(fields.get('csrf','').encode(), s['csrf'].encode()):
                 raise PermissionError
@@ -642,7 +647,7 @@ class Console(Handler):
                         scopes = scopes if isinstance(scopes, list) else [scopes]
                         created = sc_api.issue(db, owner, fields.get('name'), scopes,
                                                int(fields.get('days', 90)), grantor={'admin'})
-                        self.server.new_token = created
+                        deliver = ('API 令牌', created)
                         sc_devices.audit(db, owner, '创建 API 令牌', fields.get('name', ''))
                     elif self.path == '/api-token-revoke':
                         sc_api.revoke(db, owner, int(fields['id']))
@@ -651,7 +656,7 @@ class Console(Handler):
                         events = fields.get('event') or list(sc_api.EVENTS)
                         events = events if isinstance(events, list) else [events]
                         secret = sc_api.add_hook(db, owner, fields.get('url'), events)
-                        self.server.new_hook_secret = secret
+                        deliver = ('Webhook 签名密钥', secret)
                         sc_devices.audit(db, owner, '添加 Webhook', fields.get('url', ''))
                     else:
                         hook = int(fields['id'])
@@ -730,6 +735,15 @@ class Console(Handler):
                     '<button data-copy="command">复制启动命令</button>')+'<output role="status"></output><a href="/devices">返回设备列表</a>')
             for name in revoked:
                 self.server.drop_sessions(name)
+            if deliver is not None:
+                # 凭据只在本次响应出现一次；跳转会让创建者永远拿不到它
+                label, secret_value = deliver
+                body = ('<h1>%s 已创建</h1>'
+                        '<p>这是唯一一次显示，请立即抄走。关闭本页后无法找回。</p>'
+                        '<pre id="secret">%s</pre>'
+                        '<button data-copy="secret">复制</button>'
+                        '<a href="/admin">返回管理中心</a>' % (escape(label), escape(secret_value)))
+                return self.page(200, body)
             s['feedback'] = {'/admin/subnet-approve':'子网已批准，等待端侧确认','/admin/subnet-revoke':'子网已撤销，等待端侧确认或租约到期','/subnet-grant':'子网授权已提交','/subnet-revoke':'子网授权已撤销','/withdraw':'token 已撤回','/admin/grant':'已提交授权','/admin/revoke':'已撤销授权','/admin/retire':'已提交设备撤销','/device-rename':'设备名称已更新','/device-retire':'设备已移除，相关授权同步撤销','/admin/capacity':'档位已更新','/admin/disable':'账户已禁用','/admin/enable':'账户已启用','/admin/role':'角色已更新','/admin/password':'密码已重置','/api-token':'API 令牌已创建','/api-token-revoke':'API 令牌已吊销','/webhook':'Webhook 已添加','/webhook-delete':'Webhook 已删除','/policy-tag':'标签已保存','/policy-tag-delete':'标签已删除','/policy-rule':'策略规则已添加','/policy-rule-delete':'策略规则已删除','/exit-request':'出口节点申请已提交','/admin/exit-approve':'出口节点已批准','/exit-revoke':'出口节点已撤销'}[self.path]
             self.page(303, '', [('Location','/admin' if self.path.startswith('/admin/') else '/devices')])
         except CapacityError as error:
