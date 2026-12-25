@@ -92,7 +92,8 @@ def install(entries, own, mesh):
         table = RULE_START + idx
         if own == entry['consumer']:
             # 默认路由只在 TCP/UDP 上生效：否则封装自身也会被吸进 TUN 形成回环。
-            run('ip', 'route', 'replace', 'table', table, 'default', 'dev', name, 'src', entry['consumer'])
+            # 不指定 src：地址由 AXIS 接口决定，绑定一个尚未配置的 overlay 地址会直接报错
+            run('ip', 'route', 'replace', 'table', table, 'default', 'dev', name)
             for proto in (6, 17):
                 run('ip', 'rule', 'add', 'priority', table, 'from', entry['consumer'] + '/32', 'ipproto', proto,
                     'lookup', table, 'protocol', '186')

@@ -15,7 +15,8 @@
 | hub 中继兜底 | 默认关闭；隔离双 NAT 兜底、撤权和切回直连通过 | [中继验收记录](RELAY-FEASIBILITY.md) |
 | Web 控制台设备状态与自助操作 | 已上线（b0b6f77） | [DIRECT-REDEPLOY.md](DIRECT-REDEPLOY.md) |
 | REST API v1 与 Webhook | 已上线（503f214） | [API.md](API.md) |
-| 策略语言（标签 + 规则） | 已实现，待上线 | [POLICY.md](POLICY.md) |
+| 策略语言（标签 + 规则） | 已上线（73280c0） | [POLICY.md](POLICY.md) |
+| 出口节点（全流量 + NAT） | 已实现，待上线 | [EXIT-NODE.md](EXIT-NODE.md) |
 | 性能基线 | 单次样本，未做重复统计 | [bench/README.md](bench/README.md) |
 | 冷启动测量工具 | 已重写，新口径尚无生产实测 | [COLDSTART.md](COLDSTART.md) |
 
